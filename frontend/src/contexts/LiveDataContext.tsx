@@ -108,6 +108,7 @@ interface LiveDataMetadataChangedMessage {
 
 const LIVE_WS_INITIAL_SNAPSHOT_TIMEOUT_MS = 4_000;
 const LIVE_VIEWER_WS_PROTOCOL = 'cf-monitor-viewer';
+const LIVE_UPDATE_BATCH_WINDOW_MS = 250;
 
 export function buildLiveWebSocketUrl(origin: string, pathname = '/api/ws/live'): string {
   const url = new URL(pathname, origin);
@@ -147,9 +148,9 @@ function isMetadataChangedMessage(value: unknown): value is LiveDataMetadataChan
   return isRecord(value) && value.type === 'metadata_changed';
 }
 
-export function applyLiveUpdate(
+export function applyLiveUpdatesBatch(
   current: LiveDataResponse | null,
-  message: LiveDataUpdateMessage,
+  messages: LiveDataUpdateMessage[],
 ): LiveDataResponse {
   const base: LiveDataResponse = current || {
     online: [],
@@ -158,36 +159,76 @@ export function applyLiveUpdate(
     count: 0,
     timestamp: 0,
   };
-  const uuid = message.client;
-  const previousClient = base.clients.find(client => client.uuid === uuid);
-  const nextRecord = {
-    ...(base.data[uuid] || {}),
-    ...(message.data || {}),
-    lastReportTime: message.timestamp,
-  } as LiveRecord;
-  const nextOnline = base.online.includes(uuid) ? base.online : [...base.online, uuid];
-  const nextClient = {
-    ...nextRecord,
-    uuid,
-    name: message.name || previousClient?.name || uuid,
-    lastReportTime: message.timestamp,
-  };
+  if (messages.length === 0) return base;
 
-  const exists = base.clients.some(client => client.uuid === uuid);
-  const nextClients = exists
-    ? base.clients.map(client => (client.uuid === uuid ? nextClient : client))
-    : [...base.clients, nextClient];
+  let nextOnline = base.online;
+  const onlineSet = new Set(base.online);
+  let onlineChanged = false;
+  const nextData = { ...base.data };
+  const clientIndexByUuid = new Map<string, number>();
+  for (let i = 0; i < base.clients.length; i += 1) {
+    clientIndexByUuid.set(base.clients[i].uuid, i);
+  }
+  let nextClients = base.clients;
+  let clientsCloned = false;
+  let maxTimestamp = base.timestamp;
+
+  for (const message of messages) {
+    const uuid = message.client;
+    if (message.timestamp > maxTimestamp) maxTimestamp = message.timestamp;
+    const prevRecord = nextData[uuid];
+    const nextRecord = {
+      ...(prevRecord || {}),
+      ...(message.data || {}),
+      lastReportTime: message.timestamp,
+    } as LiveRecord;
+    nextData[uuid] = nextRecord;
+
+    if (!onlineSet.has(uuid)) {
+      if (!onlineChanged) {
+        nextOnline = [...base.online];
+        onlineChanged = true;
+      }
+      onlineSet.add(uuid);
+      nextOnline.push(uuid);
+    }
+
+    const existingIdx = clientIndexByUuid.get(uuid);
+    const previousName = existingIdx !== undefined
+      ? (clientsCloned ? nextClients[existingIdx]?.name : base.clients[existingIdx]?.name)
+      : undefined;
+    const nextClient = {
+      ...nextRecord,
+      uuid,
+      name: message.name || previousName || uuid,
+      lastReportTime: message.timestamp,
+    };
+    if (!clientsCloned) {
+      nextClients = [...base.clients];
+      clientsCloned = true;
+    }
+    if (existingIdx !== undefined) {
+      nextClients[existingIdx] = nextClient;
+    } else {
+      clientIndexByUuid.set(uuid, nextClients.length);
+      nextClients.push(nextClient);
+    }
+  }
 
   return {
     online: nextOnline,
     clients: nextClients,
-    data: {
-      ...base.data,
-      [uuid]: nextRecord,
-    },
+    data: nextData,
     count: nextOnline.length,
-    timestamp: message.timestamp,
+    timestamp: maxTimestamp,
   };
+}
+
+export function applyLiveUpdate(
+  current: LiveDataResponse | null,
+  message: LiveDataUpdateMessage,
+): LiveDataResponse {
+  return applyLiveUpdatesBatch(current, [message]);
 }
 
 export function applyLiveRemove(
@@ -247,6 +288,8 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
   const liveDataRef = useRef<LiveDataResponse | null>(null);
   const pendingEmptySnapshotRef = useRef<LiveDataResponse | null>(null);
   const emptySnapshotTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingUpdatesRef = useRef(new Map<string, LiveDataUpdateMessage>());
+  const pendingUpdatesTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingRemovalTimeoutsRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -281,6 +324,39 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
     pendingRemovalTimeoutsRef.current.delete(clientId);
   }, []);
 
+  const clearPendingUpdates = useCallback(() => {
+    pendingUpdatesRef.current.clear();
+    if (pendingUpdatesTimerRef.current) {
+      clearTimeout(pendingUpdatesTimerRef.current);
+      pendingUpdatesTimerRef.current = null;
+    }
+  }, []);
+
+  const flushPendingUpdates = useCallback(() => {
+    if (pendingUpdatesTimerRef.current) {
+      clearTimeout(pendingUpdatesTimerRef.current);
+      pendingUpdatesTimerRef.current = null;
+    }
+    if (pendingUpdatesRef.current.size === 0) return;
+    const batch = Array.from(pendingUpdatesRef.current.values());
+    pendingUpdatesRef.current.clear();
+    commitLiveData(applyLiveUpdatesBatch(liveDataRef.current, batch));
+  }, [commitLiveData]);
+
+  const enqueueLiveUpdate = useCallback((message: LiveDataUpdateMessage) => {
+    if (!liveDataRef.current) {
+      commitLiveData(applyLiveUpdatesBatch(null, [message]));
+      return;
+    }
+    pendingUpdatesRef.current.set(message.client, message);
+    if (!pendingUpdatesTimerRef.current) {
+      pendingUpdatesTimerRef.current = setTimeout(() => {
+        pendingUpdatesTimerRef.current = null;
+        flushPendingUpdates();
+      }, LIVE_UPDATE_BATCH_WINDOW_MS);
+    }
+  }, [commitLiveData, flushPendingUpdates]);
+
   const clearPendingRemovals = useCallback(() => {
     for (const timeout of pendingRemovalTimeoutsRef.current.values()) clearTimeout(timeout);
     pendingRemovalTimeoutsRef.current.clear();
@@ -289,6 +365,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
   const applyLiveSnapshot = useCallback((next: LiveDataResponse) => {
     if (!shouldDeferLiveSnapshot(liveDataRef.current, next)) {
       clearPendingEmptySnapshot();
+      clearPendingUpdates();
       clearPendingRemovals();
       commitLiveData(next);
       return true;
@@ -316,6 +393,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
   }, [commitLiveData]);
 
   useEffect(() => clearPendingEmptySnapshot, [clearPendingEmptySnapshot]);
+  useEffect(() => clearPendingUpdates, [clearPendingUpdates]);
   useEffect(() => clearPendingRemovals, [clearPendingRemovals]);
 
   const expireViewerSession = useCallback(() => {
@@ -558,13 +636,14 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
             clearInitialSnapshotTimeout();
             clearPendingEmptySnapshot();
             cancelPendingRemoval(message.client);
-            commitLiveData(applyLiveUpdate(liveDataRef.current, message));
+            enqueueLiveUpdate(message);
             setLoading(false);
             setError(null);
             return;
           }
           if (isRemoveMessage(message)) {
             clearInitialSnapshotTimeout();
+            pendingUpdatesRef.current.delete(message.client);
             scheduleLiveRemove(message);
             setLoading(false);
             return;
@@ -587,6 +666,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
       ws.addEventListener('error', () => {
         if (wsRef.current === ws) {
           clearInitialSnapshotTimeout();
+          flushPendingUpdates();
           setError('Live WebSocket unavailable');
           void fetchLiveData();
         }
@@ -596,6 +676,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
         if (wsRef.current !== ws) return;
         wsRef.current = null;
         wsOpenRef.current = false;
+        flushPendingUpdates();
         if (cancelled) return;
         clearInitialSnapshotTimeout();
         if (!wsExpiredRef.current) {
@@ -642,7 +723,7 @@ export function LiveDataProvider({ children, enabled = true, viewer = true }: Li
         ws.close();
       }
     };
-  }, [applyLiveSnapshot, authLoading, cancelPendingRemoval, clearPendingEmptySnapshot, commitLiveData, enabled, ensureFallbackViewerWindow, expireViewerSession, fetchLiveData, includeHidden, scheduleLiveRemove, viewer]);
+  }, [applyLiveSnapshot, authLoading, cancelPendingRemoval, clearPendingEmptySnapshot, enabled, enqueueLiveUpdate, ensureFallbackViewerWindow, expireViewerSession, fetchLiveData, flushPendingUpdates, includeHidden, scheduleLiveRemove, viewer]);
 
   // 轮询
   useEffect(() => {

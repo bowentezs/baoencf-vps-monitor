@@ -97,6 +97,13 @@ const ADMIN_CLIENTS_SNAPSHOT_KEY = 'admin-clients:snapshot';
 const AGENT_AUTH_SNAPSHOT_PREFIX = 'agent-auth:';
 const AGENT_AUTH_UUID_PREFIX = 'agent-auth-uuid:';
 const GEO_REGION_CACHE_MS = 48 * 60 * 60 * 1000;
+const NETWORK_METADATA_RECHECK_MS = 30 * 60 * 1000;
+const NETWORK_METADATA_RETRY_MS = 5 * 60 * 1000;
+const NETWORK_METADATA_CHECKED_MAX = 4096;
+const PING_POLICY_VERSION_CACHE_MAX = 512;
+const AGENT_ATTACHMENT_SERIALIZE_INTERVAL_MS = 30_000;
+const RECORD_PERSIST_BATCH_MAX = 32;
+const RECORD_PERSIST_BATCH_WINDOW_MS = 2_000;
 type SessionRole = 'agent' | 'viewer';
 type AgentPolicyMode = 'active' | 'idle';
 type JsonObject = Record<string, unknown>;
@@ -412,11 +419,20 @@ export class LiveDataDO {
   private policyOptionalErrorLastWriteAt: Map<string, number> = new Map();
   private adminClientsUpdatedAt: number | null = null;
   private networkMetadataSignatures = new Map<string, { signature: string; syncedAt: number }>();
+  private networkMetadataChecked = new Map<string, { inputSig: string; checkedAt: number }>();
   private basicInfoSignatures = new Map<string, string>();
   private geoRegionCache = new Map<string, { region: string; expiresAt: number }>();
   private websiteProbeLastPersistAt = new Map<string, number>();
   private clientLastReportTimes = new Map<string, number>();
   private expiredViewersNotified = new Set<string>();
+  private viewerIncludeHidden = new Map<string, boolean>();
+  private agentAttachmentMeta = new Map<string, { sourceIp?: string; region?: string; clientName: string; hidden: boolean; lastSerializedAt: number }>();
+  private agentPolicySignature = new Map<string, string>();
+  private pingPolicyVersionCache = new Map<string, string>();
+  private pendingPersistRecords: db.MonitorRecord[] = [];
+  private pendingPersistTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingPersistFlushPromise: Promise<void> | null = null;
+  private pendingPersistResolve: (() => void) | null = null;
   // 已排程到期闹钟的本地缓存；undefined 表示未知，需要向 DO 存储读取一次。
   private alarmScheduledAt: number | null | undefined = undefined;
 
@@ -503,10 +519,24 @@ export class LiveDataDO {
     ws.serializeAttachment(attachment);
     this.sessions.set(attachment.clientId, ws);
     this.sessionRoles.set(attachment.clientId, attachment.role);
-    if (attachment.role === 'viewer' && attachment.viewerExpiresAt) {
-      this.viewerExpiresAt.set(attachment.clientId, attachment.viewerExpiresAt);
+    if (attachment.role === 'viewer') {
+      this.viewerIncludeHidden.set(attachment.clientId, attachment.includeHidden === true);
+      if (attachment.viewerExpiresAt) {
+        this.viewerExpiresAt.set(attachment.clientId, attachment.viewerExpiresAt);
+      } else {
+        this.viewerExpiresAt.delete(attachment.clientId);
+      }
+      this.agentAttachmentMeta.delete(attachment.clientId);
     } else {
+      this.viewerIncludeHidden.delete(attachment.clientId);
       this.viewerExpiresAt.delete(attachment.clientId);
+      this.agentAttachmentMeta.set(attachment.clientId, {
+        sourceIp: attachment.sourceIp,
+        region: attachment.region,
+        clientName: attachment.clientName,
+        hidden: attachment.hidden,
+        lastSerializedAt: Date.now(),
+      });
     }
   }
 
@@ -523,10 +553,23 @@ export class LiveDataDO {
         }
         this.sessions.set(attachment.clientId, ws);
         this.sessionRoles.set(attachment.clientId, attachment.role);
-        if (attachment.role === 'viewer' && attachment.viewerExpiresAt) {
-          this.viewerExpiresAt.set(attachment.clientId, attachment.viewerExpiresAt);
+        if (attachment.role === 'viewer') {
+          this.viewerIncludeHidden.set(attachment.clientId, attachment.includeHidden === true);
+          if (attachment.viewerExpiresAt) {
+            this.viewerExpiresAt.set(attachment.clientId, attachment.viewerExpiresAt);
+          } else {
+            this.viewerExpiresAt.delete(attachment.clientId);
+          }
         } else {
+          this.viewerIncludeHidden.delete(attachment.clientId);
           this.viewerExpiresAt.delete(attachment.clientId);
+          this.agentAttachmentMeta.set(attachment.clientId, {
+            sourceIp: attachment.sourceIp,
+            region: attachment.region,
+            clientName: attachment.clientName,
+            hidden: attachment.hidden,
+            lastSerializedAt: now,
+          });
         }
         if (
           attachment.role === 'agent' &&
@@ -654,9 +697,9 @@ export class LiveDataDO {
     return this.buildSnapshot(includeHidden, includeOffline);
   }
 
-  private sendSnapshot(ws: WebSocket) {
+  private sendSnapshot(ws: WebSocket, includeHiddenOverride?: boolean) {
     if (ws.readyState !== WebSocket.READY_STATE_OPEN) return;
-    const includeHidden = this.getSessionAttachment(ws)?.includeHidden === true;
+    const includeHidden = includeHiddenOverride ?? (this.getSessionAttachment(ws)?.includeHidden === true);
     try {
       ws.send(JSON.stringify({
         type: 'snapshot',
@@ -682,11 +725,20 @@ export class LiveDataDO {
     network?: ReportNetworkMetadata,
     skipNetworkMetadataSync = false,
   ): MonitorReportPayload {
+    const meta = ws ? this.agentAttachmentMeta.get(clientId) : undefined;
+    const reportNetwork = network || (meta ? { sourceIp: meta.sourceIp, region: meta.region } : (ws ? this.getSessionAttachment(ws) || undefined : undefined));
     const report = this.sanitizeReport(
       normalizeMonitorReport(data),
-      network || (ws ? this.getSessionAttachment(ws) || undefined : undefined),
+      reportNetwork,
     );
     const previous = this.clients.get(clientId);
+    if (
+      (!Array.isArray(report.unlock_items) || report.unlock_items.length === 0) &&
+      Array.isArray(previous?.lastReport?.unlock_items) &&
+      previous.lastReport.unlock_items.length > 0
+    ) {
+      report.unlock_items = previous.lastReport.unlock_items;
+    }
     const wasVisible = this.isVisibleClient(previous, now);
     const next: ClientState = {
       uuid: clientId,
@@ -731,10 +783,21 @@ export class LiveDataDO {
     report: MonitorReportPayload,
     now: number,
   ): Promise<void> {
+    const candIpv4 = typeof report.ipv4 === 'string' && isPublicIpAddress(report.ipv4) ? report.ipv4.trim() : '';
+    const candIpv6 = typeof report.ipv6 === 'string' && isPublicIpAddress(report.ipv6) ? report.ipv6.trim() : '';
+    const candRegion = typeof report.region === 'string' && this.isUsefulRegion(report.region) ? report.region.trim() : '';
+    if (!candIpv4 && !candIpv6 && !candRegion) return;
+
+    const inputSig = `${candIpv4}|${candIpv6}|${candRegion}`;
+    const checked = this.networkMetadataChecked.get(clientId);
+    if (checked && checked.inputSig === inputSig && now - checked.checkedAt < NETWORK_METADATA_RECHECK_MS) {
+      return;
+    }
+
     const patch: JsonObject = {};
-    if (typeof report.ipv4 === 'string' && isPublicIpAddress(report.ipv4)) patch.ipv4 = report.ipv4.trim();
-    if (typeof report.ipv6 === 'string' && isPublicIpAddress(report.ipv6)) patch.ipv6 = report.ipv6.trim();
-    if (typeof report.region === 'string' && this.isUsefulRegion(report.region)) patch.region = report.region.trim();
+    if (candIpv4) patch.ipv4 = candIpv4;
+    if (candIpv6) patch.ipv6 = candIpv6;
+    if (candRegion) patch.region = candRegion;
 
     // 数据库已配置的 IP/地区优先，先查库再决定是否调用外部 geojs.io，避免失陷 Agent 轮换 IP 触发外部请求放大。
     const database = this.getQueryDatabase();
@@ -750,11 +813,21 @@ export class LiveDataDO {
         }
       }
     }
+    let regionResolved = hasExistingUsefulRegion || isDetailedRegion(String(patch.region || ''));
     if (!hasExistingUsefulRegion && !isDetailedRegion(String(patch.region || ''))) {
       const candidateIp = String(patch.ipv4 || patch.ipv6 || report.ipv4 || report.ipv6 || '');
       const inferredRegion = await this.inferRegionFromPublicIp(candidateIp);
-      if (inferredRegion && (!patch.region || isDetailedRegion(inferredRegion))) patch.region = inferredRegion;
+      if (inferredRegion && (!patch.region || isDetailedRegion(inferredRegion))) {
+        patch.region = inferredRegion;
+        if (isDetailedRegion(inferredRegion)) regionResolved = true;
+      }
     }
+    if (this.networkMetadataChecked.size >= NETWORK_METADATA_CHECKED_MAX) {
+      const oldestKey = this.networkMetadataChecked.keys().next().value;
+      if (oldestKey !== undefined) this.networkMetadataChecked.delete(oldestKey);
+    }
+    const checkedAt = regionResolved ? now : now - NETWORK_METADATA_RECHECK_MS + NETWORK_METADATA_RETRY_MS;
+    this.networkMetadataChecked.set(clientId, { inputSig, checkedAt });
     if (Object.keys(patch).length === 0) return;
 
     this.applyInferredNetworkMetadataToLiveReport(clientId, patch, now);
@@ -860,18 +933,31 @@ export class LiveDataDO {
     now: number,
     expiresAt?: number,
   ): void {
+    const cached = this.agentAttachmentMeta.get(clientId);
+    const metaChanged = !cached || cached.clientName !== clientName || cached.hidden !== hidden;
+    if (!metaChanged && cached && now - cached.lastSerializedAt < AGENT_ATTACHMENT_SERIALIZE_INTERVAL_MS) {
+      return;
+    }
     try {
-      const previous = this.getSessionAttachment(ws);
+      const sourceIp = cached?.sourceIp ?? this.getSessionAttachment(ws)?.sourceIp;
+      const region = cached?.region ?? this.getSessionAttachment(ws)?.region;
       ws.serializeAttachment({
         role: 'agent',
         clientId,
         clientName,
         hidden,
-        ...(previous?.sourceIp ? { sourceIp: previous.sourceIp } : {}),
-        ...(previous?.region ? { region: previous.region } : {}),
+        ...(sourceIp ? { sourceIp } : {}),
+        ...(region ? { region } : {}),
         lastReport: this.compactReportForAttachment(report),
         lastReportTime: now,
         expiresAt,
+      });
+      this.agentAttachmentMeta.set(clientId, {
+        sourceIp,
+        region,
+        clientName,
+        hidden,
+        lastSerializedAt: now,
       });
     } catch {
       // DO WebSocket attachment 限制 2KB；序列化失败时绝不中断实时上报主流程。
@@ -971,21 +1057,34 @@ export class LiveDataDO {
         clients: [...task.clients].sort(),
       })),
     });
+    const cachedVersion = this.pingPolicyVersionCache.get(digestInput);
+    if (cachedVersion) {
+      return cachedVersion;
+    }
     const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(digestInput));
-    return Array.from(new Uint8Array(digest))
+    const version = Array.from(new Uint8Array(digest))
       .slice(0, 8)
       .map(byte => byte.toString(16).padStart(2, '0'))
       .join('');
+    if (this.pingPolicyVersionCache.size >= PING_POLICY_VERSION_CACHE_MAX) {
+      const oldestKey = this.pingPolicyVersionCache.keys().next().value;
+      if (oldestKey !== undefined) this.pingPolicyVersionCache.delete(oldestKey);
+    }
+    this.pingPolicyVersionCache.set(digestInput, version);
+    return version;
   }
 
   private invalidatePingTasksCache(): void {
     this.pingTasksCache = null;
     this.pingTasksPending = null;
+    this.pingPolicyVersionCache.clear();
+    this.agentPolicySignature.clear();
   }
 
   private invalidateWebsiteProbeTasksCache(): void {
     this.websiteProbeTasksCache.clear();
     this.websiteProbeTasksPending.clear();
+    this.agentPolicySignature.clear();
   }
 
   private async getWebsiteProbeTasks(now: number, clientId?: string): Promise<db.WebsiteMonitor[]> {
@@ -1080,6 +1179,11 @@ export class LiveDataDO {
     }
   }
 
+  private computePolicySignature(policy: AgentPolicyMessage): string {
+    const websiteSig = policy.website_probe_tasks.map(task => `${task.id}:${task.interval_sec}:${task.url}`).join(',');
+    return `${policy.mode}|${policy.report_interval_sec}|${policy.viewer_ttl_sec}|${policy.ping_interval_sec}|${policy.ping_policy_version}|${websiteSig}`;
+  }
+
   private async sendCurrentPolicyToAgent(
     session: WebSocket,
     now: number,
@@ -1088,6 +1192,46 @@ export class LiveDataDO {
     clientId?: string,
   ): Promise<void> {
     const policy = await this.buildAgentPolicy(now, reportNow, forceRefreshSettings, clientId);
+    if (clientId) {
+      this.agentPolicySignature.set(clientId, this.computePolicySignature(policy));
+    }
+    this.sendAgentPolicy(session, policy);
+  }
+
+  private async maybeSendPolicyToAgent(
+    session: WebSocket,
+    now: number,
+    clientId: string,
+  ): Promise<void> {
+    const settings = await this.getAgentPolicySettings(now, false);
+    const viewerCount = this.activeViewerCount(now);
+    const mode: AgentPolicyMode = viewerCount > 0 ? 'active' : 'idle';
+    const pingTasks = this.pingTasksForClient(await this.getPingTasks(now), clientId);
+    const pingVersion = await this.pingPolicyVersion(pingTasks, settings.pingIntervalSec);
+    const websiteTasks = await this.getWebsiteProbeTasks(now, clientId);
+    const websiteSig = websiteTasks.map(task => `${task.id}:${task.interval_sec}:${task.url}`).join(',');
+    const reportIntervalSec = mode === 'active' ? settings.activeIntervalSec : settings.idleIntervalSec;
+    const signature = `${mode}|${reportIntervalSec}|${settings.viewerTtlSec}|${settings.pingIntervalSec}|${pingVersion}|${websiteSig}`;
+    if (this.agentPolicySignature.get(clientId) === signature) {
+      return;
+    }
+    const policy: AgentPolicyMessage = {
+      type: 'policy',
+      mode,
+      sample_interval_sec: reportIntervalSec,
+      report_interval_sec: reportIntervalSec,
+      report_now: false,
+      viewer_count: viewerCount,
+      viewer_ttl_sec: settings.viewerTtlSec,
+      ping_interval_sec: settings.pingIntervalSec,
+      ping_policy_version: pingVersion,
+      ping_tasks: pingTasks,
+      website_probe_tasks: websiteTasks,
+      policy_ttl_sec: mode === 'active' ? 30 : 120,
+      idle_policy_ttl_sec: 120,
+      timestamp: now,
+    };
+    this.agentPolicySignature.set(clientId, signature);
     this.sendAgentPolicy(session, policy);
   }
 
@@ -1098,7 +1242,9 @@ export class LiveDataDO {
   ): Promise<void> {
     for (const [id, session] of this.sessions) {
       if (this.sessionRoles.get(id) !== 'agent') continue;
-      this.sendAgentPolicy(session, await this.buildAgentPolicy(now, reportNow, forceRefreshSettings, id));
+      const policy = await this.buildAgentPolicy(now, reportNow, forceRefreshSettings, id);
+      this.agentPolicySignature.set(id, this.computePolicySignature(policy));
+      this.sendAgentPolicy(session, policy);
     }
   }
 
@@ -1247,7 +1393,7 @@ export class LiveDataDO {
       if (this.sessionRoles.get(id) !== 'viewer' || session.readyState !== WebSocket.READY_STATE_OPEN) {
         continue;
       }
-      const includeHidden = this.getSessionAttachment(session)?.includeHidden === true;
+      const includeHidden = this.viewerIncludeHidden.get(id) === true;
       if (audience === 'admin' && !includeHidden) continue;
       if (audience === 'public' && includeHidden) continue;
       try {
@@ -1329,6 +1475,7 @@ export class LiveDataDO {
     if (this.sessions.get(id) === session) {
       this.sessions.delete(id);
       this.sessionRoles.delete(id);
+      this.viewerIncludeHidden.delete(id);
     }
 
     if (session.readyState !== WebSocket.READY_STATE_OPEN) return;
@@ -1370,6 +1517,11 @@ export class LiveDataDO {
     this.sessions.delete(attachment.clientId);
     this.sessionRoles.delete(attachment.clientId);
     this.viewerExpiresAt.delete(attachment.clientId);
+    this.viewerIncludeHidden.delete(attachment.clientId);
+    if (attachment.role === 'agent') {
+      this.agentAttachmentMeta.delete(attachment.clientId);
+      this.agentPolicySignature.delete(attachment.clientId);
+    }
 
     if (attachment.role !== 'agent') return true;
 
@@ -1444,8 +1596,19 @@ export class LiveDataDO {
     this.clientLastReportTimes.clear();
     this.expiredViewersNotified.clear();
     this.networkMetadataSignatures.clear();
+    this.networkMetadataChecked.clear();
     this.basicInfoSignatures.clear();
     this.websiteProbeLastPersistAt.clear();
+    this.viewerIncludeHidden.clear();
+    this.agentAttachmentMeta.clear();
+    this.agentPolicySignature.clear();
+    this.pingPolicyVersionCache.clear();
+    this.pendingPersistRecords = [];
+    if (this.pendingPersistTimer !== null) {
+      clearTimeout(this.pendingPersistTimer);
+      this.pendingPersistTimer = null;
+    }
+    this.resolvePendingPersistWaiter();
     this.adminClientsUpdatedAt = null;
     this.invalidatePingTasksCache();
     this.invalidateWebsiteProbeTasksCache();
@@ -1483,6 +1646,7 @@ export class LiveDataDO {
     }
 
     const uuid = meta.uuid;
+    this.networkMetadataChecked.delete(uuid);
     const current = this.clients.get(uuid);
     if (current) {
       const wasVisible = !current.hidden;
@@ -1567,9 +1731,14 @@ export class LiveDataDO {
     }
     this.sessions.delete(meta.uuid);
     this.sessionRoles.delete(meta.uuid);
+    this.viewerIncludeHidden.delete(meta.uuid);
+    this.agentAttachmentMeta.delete(meta.uuid);
+    this.agentPolicySignature.delete(meta.uuid);
+    this.networkMetadataChecked.delete(meta.uuid);
     this.clients.delete(meta.uuid);
     this.clientLastReportTimes.delete(meta.uuid);
     this.expiredViewersNotified.delete(meta.uuid);
+    this.pendingPersistRecords = this.pendingPersistRecords.filter(record => record.client !== meta.uuid);
     await this.removeAgentAuthByUuid(String(meta.uuid));
     if (!keepMetadata) {
       await this.removeAdminClientSnapshot(String(meta.uuid));
@@ -2110,7 +2279,7 @@ export class LiveDataDO {
       this.state.acceptWebSocket(server);
 
       if (role === 'viewer') {
-        this.sendSnapshot(server);
+        this.sendSnapshot(server, attachment.includeHidden === true);
         this.runBackground('do_viewer_expiry', this.scheduleExpiryAlarm(now));
         if (activeViewersBefore === 0) {
           this.runBackground('do_agent_policy', this.broadcastAgentPolicy(now, true));
@@ -2182,7 +2351,7 @@ export class LiveDataDO {
           // 忽略 ack 发送错误
         }
       }
-      this.runBackground('do_agent_policy', this.sendCurrentPolicyToAgent(ws, now, false, false, clientId));
+      this.runBackground('do_agent_policy', this.maybeSendPolicyToAgent(ws, now, clientId));
       const basicInfoReport = this.latestBasicInfoReport(reports);
       if (basicInfoReport) {
         this.runBackground('do_basic_info_sync', this.syncBasicInfoFromReport(clientId, clientName, hidden, basicInfoReport));
@@ -2209,7 +2378,7 @@ export class LiveDataDO {
     }
 
     // 持久化放在实时响应之后，避免数据库写入延迟阻塞 Agent WebSocket ack。
-    this.runBackground('do_agent_policy', this.sendCurrentPolicyToAgent(ws, now, false, false, clientId));
+    this.runBackground('do_agent_policy', this.maybeSendPolicyToAgent(ws, now, clientId));
     this.runBackground('do_agent_expiry', this.scheduleExpiryAlarm(now));
     this.runBackground('do_record_persistence', this.persistReport(clientId, report, reportTime));
   }
@@ -2270,6 +2439,7 @@ export class LiveDataDO {
     // 闹钟已触发并从 DO 存储中消费；清空缓存，让 finally 按最新到期时间重新排程。
     this.alarmScheduledAt = null;
     try {
+      await this.flushPendingPersistRecords();
       this.removeExpiredClients(now);
       const expiredAnyViewer = this.removeExpiredViewers(now);
       if (shouldBroadcastPolicyOnViewerChange(expiredAnyViewer ? 1 : 0, this.activeViewerCount(now))) {
@@ -2284,12 +2454,7 @@ export class LiveDataDO {
   }
 
   private async isPersistDue(clientId: string, now: number): Promise<boolean> {
-    const storageKey = `record:persist:${clientId}`;
-    let lastPersist = this.recordLastPersistAt.get(clientId);
-    if (lastPersist === undefined) {
-      lastPersist = Number(await this.state.storage.get<number>(storageKey) || 0);
-      this.recordLastPersistAt.set(clientId, lastPersist);
-    }
+    const lastPersist = this.recordLastPersistAt.get(clientId) || 0;
     if (now - lastPersist < this.recordPersistIntervalMs) {
       return false;
     }
@@ -2297,9 +2462,79 @@ export class LiveDataDO {
   }
 
   private async markPersistAttempt(clientId: string, now: number): Promise<void> {
-    const storageKey = `record:persist:${clientId}`;
+    // 限频时间戳仅驻留内存，避免每节点每周期写一行 DO SQLite 配额（冷启动最多补入 1 批）。
     this.recordLastPersistAt.set(clientId, now);
-    await this.state.storage.put(storageKey, now);
+  }
+
+  private resolvePendingPersistWaiter(): void {
+    if (this.pendingPersistResolve) {
+      const resolve = this.pendingPersistResolve;
+      this.pendingPersistResolve = null;
+      resolve();
+    }
+    this.pendingPersistFlushPromise = null;
+  }
+
+  private async flushPendingPersistRecords(): Promise<void> {
+    if (this.pendingPersistTimer !== null) {
+      clearTimeout(this.pendingPersistTimer);
+      this.pendingPersistTimer = null;
+    }
+    if (this.pendingPersistRecords.length === 0) {
+      this.resolvePendingPersistWaiter();
+      return;
+    }
+
+    const database = this.getQueryDatabase();
+    const batch = this.pendingPersistRecords.splice(0, this.pendingPersistRecords.length);
+    if (!database || batch.length === 0) {
+      this.resolvePendingPersistWaiter();
+      return;
+    }
+
+    const nowMs = Date.now();
+    try {
+      const saved = await db.insertMonitorRecords(database, batch);
+      await this.recordHotPathHealthOk(
+        'do_record_persistence',
+        `batch persisted ${saved} record(s)`,
+        nowMs,
+      );
+    } catch (error) {
+      await bestEffortRecordHealthEvent(
+        database,
+        'do_record_persistence',
+        'error',
+        `batch record persist failed: ${errorDetail(error)}`,
+        { auditAction: 'do_record_persistence_error' },
+      );
+    } finally {
+      this.resolvePendingPersistWaiter();
+    }
+  }
+
+  private schedulePersistBatchFlush(): void {
+    if (this.pendingPersistRecords.length >= RECORD_PERSIST_BATCH_MAX) {
+      if (this.pendingPersistTimer !== null) {
+        clearTimeout(this.pendingPersistTimer);
+        this.pendingPersistTimer = null;
+      }
+      const task = this.flushPendingPersistRecords();
+      this.state.waitUntil(task);
+      return;
+    }
+    if (this.pendingPersistFlushPromise || this.pendingPersistTimer !== null) {
+      return;
+    }
+    const flushTask = new Promise<void>((resolve) => {
+      this.pendingPersistResolve = resolve;
+      this.pendingPersistTimer = setTimeout(() => {
+        this.pendingPersistTimer = null;
+        void this.flushPendingPersistRecords();
+      }, RECORD_PERSIST_BATCH_WINDOW_MS);
+    });
+    this.pendingPersistFlushPromise = flushTask;
+    this.state.waitUntil(flushTask);
   }
 
   /**
@@ -2704,18 +2939,14 @@ export class LiveDataDO {
     try {
       const normalizedReport = normalizeMonitorReport(report);
       const record = toMonitorRecord(clientId, time, normalizedReport);
-      await db.insertRecord(database, record);
+      this.pendingPersistRecords.push(record);
+      this.schedulePersistBatchFlush();
 
       const gpuDecision = await this.shouldPersistGPUSnapshot(clientId, normalizedReport.gpus, nowMs);
       if (gpuDecision.persist && gpuDecision.signature) {
         await db.insertGPURecords(database, clientId, time, normalizedReport.gpus);
         await this.markGPUSnapshotPersisted(clientId, gpuDecision.signature, nowMs);
       }
-      await this.recordHotPathHealthOk(
-        'do_record_persistence',
-        `record persisted for ${clientId}`,
-        nowMs,
-      );
       return true;
     } catch (error) {
       await bestEffortRecordHealthEvent(

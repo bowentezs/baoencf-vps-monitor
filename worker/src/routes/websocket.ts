@@ -5,14 +5,13 @@
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import type { Bindings, Variables } from '../index';
-import * as db from '../db/queries';
 import { getDatabase } from '../db/provider';
 import { createViewerToken, verifyViewerToken } from '../auth/viewer-token';
 import { getAgentClientIdentityByToken } from './client';
 import { isAgentTokenShape } from '../utils/client';
 import { getCloudflareClientIp, isPublicIpAddress, normalizeIpSubnetKey } from '../utils/request-ip';
 import { readLiveSnapshot, readRateLimitResult } from '../utils/do-response';
-import { hasAdminSession, invalidatePublicMetadataCache } from './public';
+import { hasAdminSession } from './public';
 import { recordVisitorSafely } from '../utils/visitor-logger';
 
 const wsRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>();
@@ -80,40 +79,6 @@ function requestRegion(c: WsContext): string {
   return [cf.city, cf.region, cf.country || c.req.header('CF-IPCountry')]
     .filter((part): part is string => typeof part === 'string' && part.trim() !== '')
     .join(', ');
-}
-
-function isUnknownRegion(region: string): boolean {
-  return /^(unknown|未知)$/i.test(region.trim());
-}
-
-function isCountryCodeRegion(region: string): boolean {
-  return /^[A-Z]{2}$/i.test(region.trim());
-}
-
-function isDetailedRegion(region: string): boolean {
-  const text = region.trim();
-  return text !== '' && !isUnknownRegion(text) && !isCountryCodeRegion(text);
-}
-
-async function syncAgentNetworkMetadata(c: WsContext, client: db.ClientIdentity, patch: Partial<db.Client>): Promise<void> {
-  const safePatch: Record<string, unknown> = { uuid: client.uuid, ...patch };
-  if (typeof patch.ipv4 === 'string') {
-    safePatch.has_ipv4 = patch.ipv4.trim() !== '';
-  }
-  if (typeof patch.ipv6 === 'string') {
-    safePatch.has_ipv6 = patch.ipv6.trim() !== '';
-  }
-  const stub = c.env.LIVE_DATA.get(c.env.LIVE_DATA.idFromName('global'));
-  await stub.fetch(new Request('https://do/client-meta', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      uuid: client.uuid,
-      name: client.name || client.uuid,
-      hidden: client.hidden,
-      client: safePatch,
-    }),
-  })).catch(() => undefined);
 }
 
 function cleanupLocalWsRateLimitBuckets(nowMs: number): void {
@@ -289,27 +254,6 @@ wsRoutes.get('/clients/report', async (c) => {
   const region = requestRegion(c);
   const sourceIp = getCloudflareClientIp(c, '');
   const sourceIpIsPublic = isPublicIpAddress(sourceIp);
-  if (region) {
-    const storedClient = await db.getClient(database, client.uuid);
-    const patch: Partial<db.Client> = {};
-    if (storedClient) {
-      if (
-        region &&
-        (
-          !storedClient.region ||
-          isUnknownRegion(storedClient.region) ||
-          (isCountryCodeRegion(storedClient.region) && isDetailedRegion(region))
-        )
-      ) {
-        patch.region = region;
-      }
-      if (Object.keys(patch).length > 0) {
-        await db.updateClient(database, client.uuid, patch);
-        await syncAgentNetworkMetadata(c, client, patch);
-        invalidatePublicMetadataCache();
-      }
-    }
-  }
 
   if (!isWebSocketUpgrade(c)) {
     return c.json({ error: 'WebSocket upgrade required' }, 400);

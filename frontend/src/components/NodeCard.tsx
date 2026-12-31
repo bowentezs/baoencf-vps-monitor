@@ -12,9 +12,30 @@ import { ClientInfo, LiveRecord } from '../types';
 import type { DailyTrafficUsage } from '../utils/dailyTraffic';
 import { getOSDisplay } from '../utils/osIcon';
 import { useIsMobile } from '../hooks/useIsMobile';
+import { useDisplayTheme } from '../hooks/useDisplayTheme';
 import { formatCpuCardLabel, formatCpuSpec } from '../utils/cpuFormat';
 import { parseMonitorTags } from '../utils/tags';
 import { getExpiryInfo } from '../utils/billing';
+
+const EMPTY_LIVE_RECORD: LiveRecord = {
+  cpu: 0,
+  ram: 0,
+  ram_total: 0,
+  swap: 0,
+  swap_total: 0,
+  disk: 0,
+  disk_total: 0,
+  net_in: 0,
+  net_out: 0,
+  net_total_up: 0,
+  net_total_down: 0,
+  load: 0,
+  temp: 0,
+  uptime: 0,
+  process_count: 0,
+  connections: 0,
+  connections_udp: 0,
+};
 
 interface NodeCardProps {
   client: ClientInfo;
@@ -242,28 +263,10 @@ function NodeIpBadges({ client, className }: { client: ClientInfo; className?: s
   );
 }
 
-export default function NodeCard({ client, live, online, statusKnown = true, todayTraffic, includeHidden = false }: NodeCardProps) {
+function NodeCard({ client, live, online, statusKnown = true, todayTraffic, includeHidden = false }: NodeCardProps) {
   const isMobile = useIsMobile();
-  const defaultLive: LiveRecord = {
-    cpu: 0,
-    ram: 0,
-    ram_total: 0,
-    swap: 0,
-    swap_total: 0,
-    disk: 0,
-    disk_total: 0,
-    net_in: 0,
-    net_out: 0,
-    net_total_up: 0,
-    net_total_down: 0,
-    load: 0,
-    temp: 0,
-    uptime: 0,
-    process_count: 0,
-    connections: 0,
-    connections_udp: 0,
-  };
-  const d = live || defaultLive;
+  const displayTheme = useDisplayTheme();
+  const d = live || EMPTY_LIVE_RECORD;
   const cpuPct = d.cpu || 0;
   const memTotal = client.mem_total || d.ram_total || 0;
   const memPct = memTotal > 0 ? (d.ram / memTotal) * 100 : 0;
@@ -417,52 +420,56 @@ export default function NodeCard({ client, live, online, statusKnown = true, tod
               <NodeIpBadges client={client} />
             </div>
 
-            <div className="node-card-next-layout" data-monitor-layout="next">
-              <div className="node-metric-grid">
-                <CompactMetric label="CPU" value={formatPercent(cpuPct)} detail={cpuDetail} title={cpuTitle} percent={cpuPct} />
-                <CompactMetric label="内存" value={formatPercent(memPct)} detail={memDetail} percent={memPct} />
-                <CompactMetric label="磁盘" value={formatPercent(diskPct)} detail={diskDetail} percent={diskPct} />
-                <CompactMetric
-                  label={hasTrafficLimit ? '月度' : '已用流量'}
-                  value={hasTrafficLimit ? `${trafficPct?.toFixed(0) || 0}%` : formatBytes(actualTrafficUsed)}
-                  detail={hasTrafficLimit ? `${formatBytes(actualTrafficUsed)} / ${formatBytes(client.traffic_limit)}` : `↑ ${formatBytes(totalUp)} · ↓ ${formatBytes(totalDown)}`}
-                  percent={hasTrafficLimit ? trafficPct : undefined}
-                  title={trafficLimitLabel || undefined}
+            {displayTheme === 'next' ? (
+              <div className="node-card-next-layout" data-monitor-layout="next">
+                <div className="node-metric-grid">
+                  <CompactMetric label="CPU" value={formatPercent(cpuPct)} detail={cpuDetail} title={cpuTitle} percent={cpuPct} />
+                  <CompactMetric label="内存" value={formatPercent(memPct)} detail={memDetail} percent={memPct} />
+                  <CompactMetric label="磁盘" value={formatPercent(diskPct)} detail={diskDetail} percent={diskPct} />
+                  <CompactMetric
+                    label={hasTrafficLimit ? '月度' : '已用流量'}
+                    value={hasTrafficLimit ? `${trafficPct?.toFixed(0) || 0}%` : formatBytes(actualTrafficUsed)}
+                    detail={hasTrafficLimit ? `${formatBytes(actualTrafficUsed)} / ${formatBytes(client.traffic_limit)}` : `↑ ${formatBytes(totalUp)} · ↓ ${formatBytes(totalDown)}`}
+                    percent={hasTrafficLimit ? trafficPct : undefined}
+                    title={trafficLimitLabel || undefined}
+                  />
+                </div>
+                <NetworkSummary
+                  uploadSpeed={uploadSpeed}
+                  downloadSpeed={downloadSpeed}
+                  todayUp={todayUp}
+                  todayDown={todayDown}
+                  totalUp={totalUp}
+                  totalDown={totalDown}
+                  uptimeLabel={uptimeFooterLabel}
+                  online={online}
                 />
               </div>
-              <NetworkSummary
-                uploadSpeed={uploadSpeed}
-                downloadSpeed={downloadSpeed}
-                todayUp={todayUp}
-                todayDown={todayDown}
-                totalUp={totalUp}
-                totalDown={totalDown}
-                uptimeLabel={uptimeFooterLabel}
-                online={online}
-              />
-            </div>
+            ) : (
+              <div className="node-card-monitor-layout" data-monitor-layout="monitor">
+                <div className="node-resource-ring-grid">
+                  <RingMetric label="CPU" percent={cpuPct} />
+                  <RingMetric label="RAM" percent={memPct} />
+                  <RingMetric label="Disk" percent={diskPct} />
+                </div>
 
-            <div className="node-card-monitor-layout" data-monitor-layout="monitor">
-              <div className="node-resource-ring-grid">
-                <RingMetric label="CPU" percent={cpuPct} />
-                <RingMetric label="RAM" percent={memPct} />
-                <RingMetric label="Disk" percent={diskPct} />
+                <NetworkSummary
+                  uploadSpeed={uploadSpeed}
+                  downloadSpeed={downloadSpeed}
+                  todayUp={todayUp}
+                  todayDown={todayDown}
+                  totalUp={totalUp}
+                  totalDown={totalDown}
+                  uptimeLabel={uptimeFooterLabel}
+                  online={online}
+                />
               </div>
-
-              <NetworkSummary
-                uploadSpeed={uploadSpeed}
-                downloadSpeed={downloadSpeed}
-                todayUp={todayUp}
-                todayDown={todayDown}
-                totalUp={totalUp}
-                totalDown={totalDown}
-                uptimeLabel={uptimeFooterLabel}
-                online={online}
-              />
-            </div>
+            )}
           </Flex>
         </Flex>
       </Link>
     </Card>
   );
 }
+
+export default React.memo(NodeCard);

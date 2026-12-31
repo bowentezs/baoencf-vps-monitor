@@ -1,7 +1,8 @@
-import React, { useCallback, useState } from 'react';
-import { Popover } from '@radix-ui/themes';
+import React, { Suspense, useCallback, useState } from 'react';
+import { Flex, Popover, Text } from '@radix-ui/themes';
 import { Popover as PopoverPrimitive } from 'radix-ui';
-import MiniPingChart from './MiniPingChart';
+
+const MiniPingChart = React.lazy(() => import('./MiniPingChart'));
 
 interface MiniPingChartFloatProps {
   uuid: string;
@@ -59,7 +60,15 @@ export default function MiniPingChartFloat({
           maxWidth: 'calc(100vw - 24px)',
         }}
       >
-        <MiniPingChart uuid={uuid} width="100%" height={chartHeight} limit={limit} rangeHours={rangeHours} includeHidden={includeHidden} />
+        {open && (
+          <Suspense fallback={
+            <Flex align="center" justify="center" style={{ width: '100%', height: chartHeight, background: 'var(--color-panel-solid)', borderRadius: 16 }}>
+              <Text size="2" color="gray">加载图表…</Text>
+            </Flex>
+          }>
+            <MiniPingChart uuid={uuid} width="100%" height={chartHeight} limit={limit} rangeHours={rangeHours} includeHidden={includeHidden} />
+          </Suspense>
+        )}
       </Popover.Content>
     </Popover.Root>
   );

@@ -1,14 +1,15 @@
 /**
  * NodeTable - sortable public node table with expandable details.
  */
-import React, { useMemo, useState } from 'react';
+import React, { Suspense, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Badge, Box, Flex, IconButton, Popover, Table, Text } from '@radix-ui/themes';
 import { ArrowDown, ArrowUp, ChevronRight, ChevronsUpDown } from 'lucide-react';
 import UsageBar from './UsageBar';
 import Flag from './Flag';
-import MiniPingChart from './MiniPingChart';
 import PriceTags from './PriceTags';
+
+const MiniPingChart = React.lazy(() => import('./MiniPingChart'));
 import { formatBytes, formatPercent, formatSpeed, formatUptime } from '../utils/format';
 import { getOSImage, getOSName } from '../utils/osIcon';
 import { ClientInfo, DailyTrafficMap, LiveDataMap, LiveRecord } from '../types';
@@ -198,7 +199,13 @@ function ExpandedNodeDetails({
         </div>
 
         <div className="node-table-ping-section">
-          <MiniPingChart uuid={node.uuid} width="100%" height={210} limit={180} fillContainer includeHidden={includeHidden} />
+          <Suspense fallback={
+            <Flex align="center" justify="center" style={{ width: '100%', height: 210 }}>
+              <Text size="2" color="gray">加载图表…</Text>
+            </Flex>
+          }>
+            <MiniPingChart uuid={node.uuid} width="100%" height={210} limit={180} fillContainer includeHidden={includeHidden} />
+          </Suspense>
         </div>
       </div>
     </Box>

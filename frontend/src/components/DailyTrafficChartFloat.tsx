@@ -1,21 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { Box, Flex, Popover, SegmentedControl, Text } from '@radix-ui/themes';
 import { Popover as PopoverPrimitive } from 'radix-ui';
-import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  Line,
-  LineChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
 import { publicFetch } from '../utils/api';
 import { getLocalStorageItem, setLocalStorageItem } from '../utils/browserStorage';
 import { normalizeDailyTrafficResponse, type DailyTrafficRow } from '../utils/dailyTraffic';
 import { formatBytes } from '../utils/format';
+
+const LazyDailyTrafficChartBody = React.lazy(() => import('./DailyTrafficChartBody'));
 
 type TrafficRangeDays = 7 | 30;
 type TrafficChartType = 'line' | 'bar';
@@ -157,91 +148,15 @@ export default function DailyTrafficChartFloat({
             <Flex align="center" justify="center" style={{ height: '100%' }}>
               <Text size="2" color="red">每日流量暂不可用</Text>
             </Flex>
-          ) : (
-            <ResponsiveContainer width="100%" height="100%">
-              {chartType === 'line' ? (
-                <LineChart data={chartData} margin={{ top: 12, right: 8, bottom: 0, left: 0 }}>
-                  <CartesianGrid vertical={false} strokeDasharray="3 3" opacity={0.25} />
-                  <XAxis
-                    dataKey="label"
-                    fontSize={11}
-                    minTickGap={days === 30 ? 18 : 8}
-                    tickLine={false}
-                    axisLine={false}
-                  />
-                  <YAxis
-                    width={58}
-                    fontSize={11}
-                    tickLine={false}
-                    axisLine={false}
-                    tickFormatter={(value) => formatBytes(Number(value))}
-                  />
-                  <Tooltip
-                    labelFormatter={(label) => `${String(label)} 北京时间`}
-                    formatter={(value: number, name) => [formatBytes(Number(value)), name]}
-                    contentStyle={{
-                      border: '1px solid var(--gray-5)',
-                      borderRadius: 8,
-                      background: 'var(--color-panel-solid)',
-                      color: 'var(--gray-12)',
-                      fontSize: 12,
-                    }}
-                  />
-                  <Line
-                    type="monotone"
-                    dataKey="up"
-                    name="上传"
-                    stroke="var(--blue-9)"
-                    strokeWidth={2}
-                    dot={false}
-                    activeDot={false}
-                    isAnimationActive={false}
-                  />
-                  <Line
-                    type="monotone"
-                    dataKey="down"
-                    name="下载"
-                    stroke="var(--green-9)"
-                    strokeWidth={2}
-                    dot={false}
-                    activeDot={false}
-                    isAnimationActive={false}
-                  />
-                </LineChart>
-              ) : (
-                <BarChart data={chartData} margin={{ top: 12, right: 8, bottom: 0, left: 0 }}>
-                  <CartesianGrid vertical={false} strokeDasharray="3 3" opacity={0.25} />
-                  <XAxis
-                    dataKey="label"
-                    fontSize={11}
-                    minTickGap={days === 30 ? 18 : 8}
-                    tickLine={false}
-                    axisLine={false}
-                  />
-                  <YAxis
-                    width={58}
-                    fontSize={11}
-                    tickLine={false}
-                    axisLine={false}
-                    tickFormatter={(value) => formatBytes(Number(value))}
-                  />
-                  <Tooltip
-                    labelFormatter={(label) => `${String(label)} 北京时间`}
-                    formatter={(value: number, name) => [formatBytes(Number(value)), name]}
-                    contentStyle={{
-                      border: '1px solid var(--gray-5)',
-                      borderRadius: 8,
-                      background: 'var(--color-panel-solid)',
-                      color: 'var(--gray-12)',
-                      fontSize: 12,
-                    }}
-                  />
-                  <Bar dataKey="up" name="上传" fill="var(--blue-9)" radius={[3, 3, 0, 0]} isAnimationActive={false} />
-                  <Bar dataKey="down" name="下载" fill="var(--green-9)" radius={[3, 3, 0, 0]} isAnimationActive={false} />
-                </BarChart>
-              )}
-            </ResponsiveContainer>
-          )}
+          ) : open ? (
+            <Suspense fallback={
+              <Flex align="center" justify="center" style={{ height: '100%' }}>
+                <Text size="2" color="gray">加载图表…</Text>
+              </Flex>
+            }>
+              <LazyDailyTrafficChartBody chartType={chartType} chartData={chartData} days={days} />
+            </Suspense>
+          ) : null}
         </Box>
       </Popover.Content>
     </Popover.Root>

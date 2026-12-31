@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { Flex, Text, Box } from '@radix-ui/themes';
 import { useLocation } from 'react-router-dom';
 import { AlertTriangle, Globe2, RadioTower, Signal, UploadCloud } from 'lucide-react';
@@ -81,11 +81,18 @@ function liveClientsAsPublicClients(liveClients: LiveDataMap['clients'] = []): C
 }
 
 function mergeLiveClientMetadata(clients: ClientInfo[], liveClients: LiveDataMap['clients'] = []): ClientInfo[] {
-  const liveByUuid = new Map((liveClients || []).map((client) => [client.uuid, client]));
-  return clients.map((client) => {
+  if (!liveClients || liveClients.length === 0) return clients;
+  const liveByUuid = new Map(liveClients.map((client) => [client.uuid, client]));
+  let changed = false;
+  const merged = clients.map((client) => {
     const liveClient = liveByUuid.get(client.uuid);
-    return liveClient?.region && !client.region ? { ...client, region: liveClient.region } : client;
+    if (liveClient?.region && !client.region) {
+      changed = true;
+      return { ...client, region: liveClient.region };
+    }
+    return client;
   });
+  return changed ? merged : clients;
 }
 
 function applyPublicClientUpdate(current: ClientInfo[], detail: PublicDataUpdateDetail | undefined, includeHidden: boolean): ClientInfo[] {
@@ -446,9 +453,13 @@ export default function Index() {
     return cached?.clients && cached.clients.length > 0 ? cached.clients : clients;
   }, [clients]);
 
-  const displayClients = effectiveClients.length > 0
-    ? mergeLiveClientMetadata(effectiveClients, liveMap.clients)
-    : liveClientsAsPublicClients(liveMap.clients);
+  const displayClients = useMemo(() => (
+    effectiveClients.length > 0
+      ? mergeLiveClientMetadata(effectiveClients, liveMap.clients)
+      : liveClientsAsPublicClients(liveMap.clients)
+  ), [effectiveClients, liveMap.clients]);
+
+  const onlineSet = useMemo(() => new Set(liveMap.online), [liveMap.online]);
 
   const stats = useMemo(() => {
     return getNodeStatsSummary(displayClients, liveMap);
@@ -457,35 +468,37 @@ export default function Index() {
   // Apply offline server position sorting
   const sortedClients = useMemo(() => {
     if (!liveStatusKnown || offlinePosition === 'keep') return displayClients;
-    const onlineSet = liveMap.online;
     return [...displayClients].sort((a, b) => {
-      const aOnline = onlineSet.includes(a.uuid);
-      const bOnline = onlineSet.includes(b.uuid);
+      const aOnline = onlineSet.has(a.uuid);
+      const bOnline = onlineSet.has(b.uuid);
       if (aOnline === bOnline) return 0;
       if (offlinePosition === 'first') return aOnline ? 1 : -1;
       return aOnline ? -1 : 1;
     });
-  }, [displayClients, liveStatusKnown, offlinePosition, liveMap.online]);
+  }, [displayClients, liveStatusKnown, offlinePosition, onlineSet]);
 
   const apiError = !clientsLoading && displayClients.length === 0 ? (clientsError || error) : null;
 
   const statusCards = buildDashboardStatusCards(stats, liveStatusKnown);
 
-  const renderGrid = (nodes: ClientInfo[], ld: LiveDataMap) => (
-    <Box className="node-card-grid" style={nodeCardGridStyle}>
-      {nodes.map(client => (
-        <NodeCard
-          key={client.uuid}
-          client={client}
-          live={ld.data[client.uuid]}
-          todayTraffic={dailyTraffic[client.uuid]}
-          online={ld.online.includes(client.uuid)}
-          statusKnown={liveStatusKnown}
-          includeHidden={isAuthenticated}
-        />
-      ))}
-    </Box>
-  );
+  const renderGrid = useCallback((nodes: ClientInfo[], ld: LiveDataMap) => {
+    const gridOnlineSet = new Set(ld.online);
+    return (
+      <Box className="node-card-grid" style={nodeCardGridStyle}>
+        {nodes.map(client => (
+          <NodeCard
+            key={client.uuid}
+            client={client}
+            live={ld.data[client.uuid]}
+            todayTraffic={dailyTraffic[client.uuid]}
+            online={gridOnlineSet.has(client.uuid)}
+            statusKnown={liveStatusKnown}
+            includeHidden={isAuthenticated}
+          />
+        ))}
+      </Box>
+    );
+  }, [dailyTraffic, liveStatusKnown, isAuthenticated]);
 
   return (
     <div className="monitor-dashboard-page">
