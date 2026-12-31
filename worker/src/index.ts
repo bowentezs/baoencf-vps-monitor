@@ -5,6 +5,7 @@
 
 import { Hono } from 'hono';
 import type { Context } from 'hono';
+import { HTTPException } from 'hono/http-exception';
 import { APP_VERSION } from './utils/app-version';
 import { shortGitSha } from './utils/update-check';
 import { AGENT_SHA256SUMS } from './generated/agent-shasums';
@@ -157,6 +158,8 @@ function canServeWithoutDatabaseStartup(pathname: string): boolean {
     pathname === '/agent/install-windows.ps1' ||
     pathname === '/api/login' ||
     pathname === '/api/login/mfa' ||
+    pathname === '/api/login/passkey/options' ||
+    pathname === '/api/login/passkey/verify' ||
     pathname === '/api/logout' ||
     pathname === '/api/me' ||
     pathname === '/api/clients' ||
@@ -438,6 +441,44 @@ app.notFound((c) => {
     return c.text('CF VPS Monitor frontend asset not found. Run `npm run build` in ../frontend and check [assets] in worker/wrangler.toml.', 404);
   }
   return c.json({ error: 'Not Found' }, 404);
+});
+
+app.onError((error, c) => {
+  if (error instanceof DatabaseConfigurationError) {
+    return databaseStartupErrorResponse(c.req.raw, error);
+  }
+  if (error instanceof HTTPException) {
+    const response = error.getResponse();
+    const headers = new Headers(response.headers);
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+      if (!headers.has(name)) {
+        headers.set(name, value);
+      }
+    }
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
+  console.error('[worker] unhandled error:', errorDetail(error));
+  const url = new URL(c.req.url);
+  if (url.pathname.startsWith('/api/')) {
+    return new Response(JSON.stringify({ error: 'Internal Server Error' }), {
+      status: 500,
+      headers: withSecurityHeaders({
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+      }),
+    });
+  }
+  return new Response('Internal Server Error', {
+    status: 500,
+    headers: withSecurityHeaders({
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'no-store',
+    }),
+  });
 });
 
 type ScheduledSettings = Record<string, string>;
