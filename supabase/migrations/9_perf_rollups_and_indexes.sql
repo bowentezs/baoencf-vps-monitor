@@ -72,6 +72,7 @@ begin
       greatest(coalesce((item->>'net_total_up')::double precision, 0), 0)::bigint as total_up,
       greatest(coalesce((item->>'net_total_down')::double precision, 0), 0)::bigint as total_down
     from jsonb_array_elements(input_rows) item
+    join public.clients c on c.uuid = item->>'client'
     where item->>'client' is not null
       and (item->>'time') is not null
     order by item->>'client' asc, (item->>'time')::timestamptz asc
@@ -204,6 +205,14 @@ begin
     return;
   end if;
 
+  if input_record->>'client' is null or (input_record->>'time') is null then
+    return;
+  end if;
+
+  if not exists (select 1 from public.clients c where c.uuid = input_record->>'client') then
+    return;
+  end if;
+
   insert into records (
     client, time, cpu, gpu, ram, ram_total, swap, swap_total, load, temp,
     disk, disk_total, net_in, net_out, net_total_up, net_total_down,
@@ -274,6 +283,7 @@ begin
     coalesce((item->>'connections_udp')::integer, 0),
     coalesce((item->>'uptime')::double precision, 0)
   from jsonb_array_elements(input_records) item
+  join public.clients c on c.uuid = item->>'client'
   where item->>'client' is not null
     and (item->>'time')::timestamptz is not null;
 
@@ -563,7 +573,7 @@ grant execute on function public.cfm_ping_records_for_tasks(text, jsonb, integer
 grant execute on function public.cfm_delete_old_website_checks(text, integer) to service_role;
 
 insert into settings (key, value)
-values ('schema_bootstrap_version', 'postgres-2026-12-31-perf-phase2-v1')
+values ('schema_bootstrap_version', 'postgres-2026-12-31-perf-phase2-v2')
 on conflict (key) do update set value = excluded.value;
 
 analyze public.records;

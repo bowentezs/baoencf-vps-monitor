@@ -416,6 +416,8 @@ export class LiveDataDO {
   private pingTasksPending: Promise<db.PingTask[]> | null = null;
   private websiteProbeTasksCache: Map<string, { value: db.WebsiteMonitor[]; expiresAt: number }> = new Map();
   private websiteProbeTasksPending: Map<string, Promise<db.WebsiteMonitor[]>> = new Map();
+  private websiteProbeHasActiveTasks: { value: boolean; expiresAt: number } | null = null;
+  private websiteProbeHasActiveTasksPending: Promise<boolean> | null = null;
   private policyOptionalErrorLastWriteAt: Map<string, number> = new Map();
   private adminClientsUpdatedAt: number | null = null;
   private networkMetadataSignatures = new Map<string, { signature: string; syncedAt: number }>();
@@ -1084,7 +1086,37 @@ export class LiveDataDO {
   private invalidateWebsiteProbeTasksCache(): void {
     this.websiteProbeTasksCache.clear();
     this.websiteProbeTasksPending.clear();
+    this.websiteProbeHasActiveTasks = null;
+    this.websiteProbeHasActiveTasksPending = null;
     this.agentPolicySignature.clear();
+  }
+
+  private async hasActiveAgentWebsiteProbes(now: number): Promise<boolean> {
+    const database = this.getQueryDatabase();
+    if (!database) return false;
+    if (this.websiteProbeHasActiveTasks && this.websiteProbeHasActiveTasks.expiresAt > now) {
+      return this.websiteProbeHasActiveTasks.value;
+    }
+    if (this.websiteProbeHasActiveTasksPending) return this.websiteProbeHasActiveTasksPending;
+
+    const pending = db.listWebsiteMonitors(database)
+      .then((monitors) => {
+        const hasActive = monitors.some(monitor => monitor.enabled && monitor.agent_probe_mode !== 'off');
+        this.websiteProbeHasActiveTasks = {
+          value: hasActive,
+          expiresAt: now + WEBSITE_PROBE_TASK_CACHE_MS,
+        };
+        return hasActive;
+      })
+      .catch(() => true);
+    this.websiteProbeHasActiveTasksPending = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.websiteProbeHasActiveTasksPending === pending) {
+        this.websiteProbeHasActiveTasksPending = null;
+      }
+    }
   }
 
   private async getWebsiteProbeTasks(now: number, clientId?: string): Promise<db.WebsiteMonitor[]> {
@@ -1094,6 +1126,15 @@ export class LiveDataDO {
     if (cached && cached.expiresAt > now) return cached.value;
     const existing = this.websiteProbeTasksPending.get(clientId);
     if (existing) return existing;
+
+    const hasActive = await this.hasActiveAgentWebsiteProbes(now);
+    if (!hasActive) {
+      this.websiteProbeTasksCache.set(clientId, {
+        value: [],
+        expiresAt: now + WEBSITE_PROBE_TASK_CACHE_MS,
+      });
+      return [];
+    }
 
     const pending = db.listAgentWebsiteProbeTasks(database, clientId, new Date(now).toISOString(), 20)
       .then((tasks) => {

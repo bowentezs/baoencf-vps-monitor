@@ -275,12 +275,9 @@ export default function Index() {
           // Keep existing daily traffic snapshot on transient fetch failures.
         });
     };
-    if (!initialBootstrap?.daily_traffic || isAuthenticated) {
-      loadDailyTraffic();
-    }
     const timer = window.setInterval(loadDailyTraffic, 120_000);
     return () => { cancelled = true; window.clearInterval(timer); };
-  }, [authLoading, initialBootstrap?.daily_traffic, isAuthenticated, monitorMode]);
+  }, [authLoading, isAuthenticated, monitorMode]);
 
   useEffect(() => {
     let cancelled = false;
@@ -298,20 +295,42 @@ export default function Index() {
     }
     setClientsLoading(true);
 
+    const loadDailyTrafficFallback = () => {
+      const suffix = isAuthenticated ? '&include_hidden=1' : '';
+      fetchWithBootstrapRetry(`/api/traffic/daily?days=1${suffix}`, isAuthenticated ? { cache: 'no-store' } : undefined)
+        .then((response) => {
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          return response.json();
+        })
+        .then((payload) => {
+          if (!cancelled) setDailyTraffic(latestDailyTrafficByClient(normalizeDailyTrafficResponse(payload)));
+        })
+        .catch(() => {
+          // Keep existing daily traffic snapshot on transient fetch failures.
+        });
+    };
+
     const loadClients = () => {
       fetchPublicBootstrap({ includeHidden: isAuthenticated })
         .then(data => {
-          if (!cancelled && data.daily_traffic) {
-            setDailyTraffic(latestDailyTrafficByClient(data.daily_traffic));
+          if (!cancelled) {
+            if (data.daily_traffic) {
+              setDailyTraffic(latestDailyTrafficByClient(data.daily_traffic));
+            } else {
+              loadDailyTrafficFallback();
+            }
           }
           if (data.clients !== undefined) return data.clients;
           throw new Error('Bootstrap clients missing');
         })
-        .catch(() => fetchWithBootstrapRetry(`/api/clients${isAuthenticated ? '?include_hidden=1' : ''}`)
-          .then(res => {
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            return res.json();
-          }))
+        .catch(() => {
+          loadDailyTrafficFallback();
+          return fetchWithBootstrapRetry(`/api/clients${isAuthenticated ? '?include_hidden=1' : ''}`)
+            .then(res => {
+              if (!res.ok) throw new Error(`HTTP ${res.status}`);
+              return res.json();
+            });
+        })
         .then(data => {
           const clients = normalizePublicClients(data, { includeHidden: isAuthenticated });
           const listPayload = Array.isArray(data) ||
@@ -357,6 +376,9 @@ export default function Index() {
       }
       fetchPublicBootstrap({ cache: 'reload', cacheBust: true, includeHidden: isAuthenticated })
         .then(data => {
+          if (!cancelled && data.daily_traffic) {
+            setDailyTraffic(latestDailyTrafficByClient(data.daily_traffic));
+          }
           if (data.clients === undefined) throw new Error('Bootstrap clients missing');
           if (!cancelled && data.clients !== undefined) {
             const nextClients = data.clients;

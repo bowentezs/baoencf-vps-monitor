@@ -104,6 +104,9 @@ assert.match(perfPhase2Sql, /alter table public\.client_traffic_state force row 
 assert.match(perfPhase2Sql, /pg_catalog\.pg_class/i);
 assert.match(perfPhase2Sql, /idx_records_client_time_desc/i);
 assert.match(perfPhase2Sql, /idx_ping_snapshots_client_time_desc/i);
+assert.match(perfPhase2Sql, /cfm_apply_daily_traffic_records[\s\S]*?join public\.clients c on c\.uuid = item->>'client'/i);
+assert.match(perfPhase2Sql, /cfm_insert_monitor_records[\s\S]*?join public\.clients c on c\.uuid = item->>'client'/i);
+assert.match(perfPhase2Sql, /cfm_insert_monitor_record\(input_record jsonb\)[\s\S]*?exists \(select 1 from public\.clients c where c\.uuid = input_record->>'client'\)/i);
 assert.match(adminPasskeysSql, /create table if not exists public\.admin_passkeys/i);
 assert.match(adminPasskeysSql, /alter table public\.admin_passkeys enable row level security/i);
 assert.match(adminPasskeysSql, /alter table public\.admin_passkeys force row level security/i);

@@ -1356,6 +1356,70 @@ func TestReportPreparerDedupeUnlockItems(t *testing.T) {
 	if len(r3.UnlockItems) != 1 {
 		t.Fatalf("changed unlock_items should be sent, got %d", len(r3.UnlockItems))
 	}
+
+	p.resetSessionState()
+	r4 := Report{UnlockItems: []UnlockItem{{Platform: "ChatGPT", Status: "no"}}}
+	p.dedupeUnlockItems(&r4)
+	if len(r4.UnlockItems) != 1 {
+		t.Fatalf("unlock_items should be resent after resetSessionState, got %d", len(r4.UnlockItems))
+	}
+
+	httpPreparer := &reportPreparer{disableUnlockDedupe: true}
+	hr1 := Report{UnlockItems: items}
+	hr2 := Report{UnlockItems: items}
+	httpPreparer.dedupeUnlockItems(&hr1)
+	httpPreparer.dedupeUnlockItems(&hr2)
+	if len(hr1.UnlockItems) != 1 || len(hr2.UnlockItems) != 1 {
+		t.Fatalf("HTTP preparer should always keep unlock_items, got %d and %d", len(hr1.UnlockItems), len(hr2.UnlockItems))
+	}
+}
+
+func TestSharedPublicHTTPTransportSingleton(t *testing.T) {
+	tr1 := sharedPublicHTTPTransport()
+	tr2 := sharedPublicHTTPTransport()
+	if tr1 == nil || tr1 != tr2 {
+		t.Fatalf("sharedPublicHTTPTransport should return a non-nil singleton")
+	}
+	if tr1.MaxIdleConns < 1 || tr1.MaxIdleConnsPerHost < 1 {
+		t.Fatalf("unexpected transport pool settings: MaxIdleConns=%d MaxIdleConnsPerHost=%d", tr1.MaxIdleConns, tr1.MaxIdleConnsPerHost)
+	}
+}
+
+func TestDiskUsageCacheKeyMatchesFilters(t *testing.T) {
+	origInclude, origExclude := mountInclude, mountExclude
+	defer func() {
+		mountInclude, mountExclude = origInclude, origExclude
+		diskUsageCacheMu.Lock()
+		diskUsageCacheAt = time.Time{}
+		diskUsageCacheKey = ""
+		diskUsageUsed = 0
+		diskUsageTotal = 0
+		diskUsageCacheMu.Unlock()
+	}()
+
+	mountInclude = "/data"
+	mountExclude = "/boot"
+	diskUsageCacheMu.Lock()
+	diskUsageCacheAt = time.Now()
+	diskUsageCacheKey = mountInclude + "\n" + mountExclude
+	diskUsageUsed = 123
+	diskUsageTotal = 456
+	diskUsageCacheMu.Unlock()
+
+	used, total := diskUsageTotals()
+	if used != 123 || total != 456 {
+		t.Fatalf("expected cache hit for matching filters, got (%d,%d)", used, total)
+	}
+
+	mountExclude = "/tmp"
+	_, _ = diskUsageTotals()
+	diskUsageCacheMu.Lock()
+	gotKey := diskUsageCacheKey
+	diskUsageCacheMu.Unlock()
+	wantKey := "/data\n/tmp"
+	if gotKey != wantKey {
+		t.Fatalf("cache key = %q, want %q", gotKey, wantKey)
+	}
 }
 
 func BenchmarkProcessCountFromProc(b *testing.B) {

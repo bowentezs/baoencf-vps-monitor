@@ -66,3 +66,16 @@ test('pingPolicyVersion 缓存 SHA-256 结果', () => {
   const versionFn = sliceBetween(liveDataSource, 'private async pingPolicyVersion(', 'private invalidatePingTasksCache(');
   assert.match(versionFn, /this\.pingPolicyVersionCache\.get\(digestInput\)/);
 });
+
+test('getWebsiteProbeTasks 在无启用任务时通过全局短路缓存避免按节点查库', () => {
+  const invalidateFn = sliceBetween(liveDataSource, 'private invalidateWebsiteProbeTasksCache(', 'private async hasActiveAgentWebsiteProbes(');
+  assert.match(invalidateFn, /this\.websiteProbeHasActiveTasks = null;/);
+  assert.match(invalidateFn, /this\.websiteProbeHasActiveTasksPending = null;/);
+
+  const probeFn = sliceBetween(liveDataSource, 'private async getWebsiteProbeTasks(', 'private activeViewerCount(');
+  const shortCircuitIdx = probeFn.indexOf('await this.hasActiveAgentWebsiteProbes(now)');
+  const rpcIdx = probeFn.indexOf('db.listAgentWebsiteProbeTasks(');
+  assert.notEqual(shortCircuitIdx, -1);
+  assert.notEqual(rpcIdx, -1);
+  assert.ok(shortCircuitIdx < rpcIdx, 'hasActiveAgentWebsiteProbes 短路检查必须先于按节点查库 RPC');
+});

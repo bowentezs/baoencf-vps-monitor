@@ -389,6 +389,7 @@ type reportPreparer struct {
 	lastTimestampMs     int64
 	lastBasicInfoAt     time.Time
 	lastUnlockSignature string
+	disableUnlockDedupe bool
 	ready               bool
 }
 
@@ -1282,7 +1283,7 @@ var (
 
 func sharedPublicHTTPTransport() *http.Transport {
 	publicHTTPTransportOnce.Do(func() {
-		cachedPublicHTTPTransport = publicHTTPTransport(10 * time.Second)
+		cachedPublicHTTPTransport = publicHTTPTransport(30 * time.Second)
 		cachedPublicHTTPTransport.MaxIdleConns = 64
 		cachedPublicHTTPTransport.MaxIdleConnsPerHost = 8
 		cachedPublicHTTPTransport.IdleConnTimeout = 60 * time.Second
@@ -1331,7 +1332,7 @@ func executeWebsiteTCPProbe(task WebsiteProbeTask) WebsiteProbeResult {
 
 func runHTTPReporter() {
 	log.Println("HTTP reporter started")
-	preparer := &reportPreparer{}
+	preparer := &reportPreparer{disableUnlockDedupe: true}
 	pingState := newPingReportState()
 	currentSampleInterval := normalizeReportDuration(time.Duration(reportInterval) * time.Second)
 	currentUploadInterval := currentSampleInterval
@@ -1477,6 +1478,7 @@ func runWebSocketSession(
 	var pending []Report
 
 	initialStart := time.Now()
+	preparer.resetSessionState()
 	pending = append(pending, prepareReportWithPing(preparer, pingState, currentInterval))
 	if err := sendWebSocketReports(conn, pending); err != nil {
 		log.Printf("WebSocket initial report failed: %v", err)
@@ -2254,18 +2256,20 @@ func diskDeviceID(partition disk.PartitionStat) string {
 }
 
 var (
-	diskUsageCacheMu sync.Mutex
-	diskUsageCacheAt time.Time
-	diskUsageUsed    int64
-	diskUsageTotal   int64
+	diskUsageCacheMu  sync.Mutex
+	diskUsageCacheAt  time.Time
+	diskUsageCacheKey string
+	diskUsageUsed     int64
+	diskUsageTotal    int64
 )
 
 const diskUsageCacheTTL = 30 * time.Second
 
 func diskUsageTotals() (int64, int64) {
 	now := time.Now()
+	cacheKey := mountInclude + "\n" + mountExclude
 	diskUsageCacheMu.Lock()
-	if !diskUsageCacheAt.IsZero() && now.Sub(diskUsageCacheAt) < diskUsageCacheTTL {
+	if !diskUsageCacheAt.IsZero() && diskUsageCacheKey == cacheKey && now.Sub(diskUsageCacheAt) < diskUsageCacheTTL {
 		used, total := diskUsageUsed, diskUsageTotal
 		diskUsageCacheMu.Unlock()
 		return used, total
@@ -2274,6 +2278,7 @@ func diskUsageTotals() (int64, int64) {
 
 	used, total := diskUsageTotalsUncached()
 	diskUsageCacheMu.Lock()
+	diskUsageCacheKey = cacheKey
 	diskUsageUsed = used
 	diskUsageTotal = total
 	diskUsageCacheAt = now
@@ -3125,8 +3130,15 @@ func unlockItemsSignature(items []UnlockItem) string {
 	return shortHash(string(data))
 }
 
+func (p *reportPreparer) resetSessionState() {
+	if p == nil {
+		return
+	}
+	p.lastUnlockSignature = ""
+}
+
 func (p *reportPreparer) dedupeUnlockItems(report *Report) {
-	if p == nil || report == nil || len(report.UnlockItems) == 0 {
+	if p == nil || p.disableUnlockDedupe || report == nil || len(report.UnlockItems) == 0 {
 		return
 	}
 	sig := unlockItemsSignature(report.UnlockItems)
