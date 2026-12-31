@@ -418,6 +418,7 @@ export class LiveDataDO {
   private websiteProbeTasksPending: Map<string, Promise<db.WebsiteMonitor[]>> = new Map();
   private websiteProbeHasActiveTasks: { value: boolean; expiresAt: number } | null = null;
   private websiteProbeHasActiveTasksPending: Promise<boolean> | null = null;
+  private websiteProbeCacheEpoch = 0;
   private policyOptionalErrorLastWriteAt: Map<string, number> = new Map();
   private adminClientsUpdatedAt: number | null = null;
   private networkMetadataSignatures = new Map<string, { signature: string; syncedAt: number }>();
@@ -1084,6 +1085,7 @@ export class LiveDataDO {
   }
 
   private invalidateWebsiteProbeTasksCache(): void {
+    this.websiteProbeCacheEpoch += 1;
     this.websiteProbeTasksCache.clear();
     this.websiteProbeTasksPending.clear();
     this.websiteProbeHasActiveTasks = null;
@@ -1099,13 +1101,16 @@ export class LiveDataDO {
     }
     if (this.websiteProbeHasActiveTasksPending) return this.websiteProbeHasActiveTasksPending;
 
+    const epoch = this.websiteProbeCacheEpoch;
     const pending = db.listWebsiteMonitors(database)
       .then((monitors) => {
         const hasActive = monitors.some(monitor => monitor.enabled && monitor.agent_probe_mode !== 'off');
-        this.websiteProbeHasActiveTasks = {
-          value: hasActive,
-          expiresAt: now + WEBSITE_PROBE_TASK_CACHE_MS,
-        };
+        if (this.websiteProbeCacheEpoch === epoch) {
+          this.websiteProbeHasActiveTasks = {
+            value: hasActive,
+            expiresAt: now + WEBSITE_PROBE_TASK_CACHE_MS,
+          };
+        }
         return hasActive;
       })
       .catch(() => true);
@@ -1127,21 +1132,26 @@ export class LiveDataDO {
     const existing = this.websiteProbeTasksPending.get(clientId);
     if (existing) return existing;
 
+    const epoch = this.websiteProbeCacheEpoch;
     const hasActive = await this.hasActiveAgentWebsiteProbes(now);
     if (!hasActive) {
-      this.websiteProbeTasksCache.set(clientId, {
-        value: [],
-        expiresAt: now + WEBSITE_PROBE_TASK_CACHE_MS,
-      });
+      if (this.websiteProbeCacheEpoch === epoch) {
+        this.websiteProbeTasksCache.set(clientId, {
+          value: [],
+          expiresAt: now + WEBSITE_PROBE_TASK_CACHE_MS,
+        });
+      }
       return [];
     }
 
     const pending = db.listAgentWebsiteProbeTasks(database, clientId, new Date(now).toISOString(), 20)
       .then((tasks) => {
-        this.websiteProbeTasksCache.set(clientId, {
-          value: tasks,
-          expiresAt: now + WEBSITE_PROBE_TASK_CACHE_MS,
-        });
+        if (this.websiteProbeCacheEpoch === epoch) {
+          this.websiteProbeTasksCache.set(clientId, {
+            value: tasks,
+            expiresAt: now + WEBSITE_PROBE_TASK_CACHE_MS,
+          });
+        }
         return tasks;
       });
     this.websiteProbeTasksPending.set(clientId, pending);
@@ -2023,6 +2033,14 @@ export class LiveDataDO {
     return null;
   }
 
+  private latestUnlockItemsFromReports(reports: JsonObject[]): unknown[] | undefined {
+    for (let index = reports.length - 1; index >= 0; index -= 1) {
+      const items = reports[index].unlock_items;
+      if (Array.isArray(items) && items.length > 0) return items;
+    }
+    return undefined;
+  }
+
   private isUsefulRegion(region: string): boolean {
     const text = region.trim();
     return text !== '' && !isUnknownRegionValue(text);
@@ -2365,6 +2383,7 @@ export class LiveDataDO {
     if (data?.type === 'reports' && Array.isArray(data.reports)) {
       const reports = data.reports.slice(0, AGENT_REPORT_MAX_BATCH).filter(isObjectPayload);
       const lastRawReport = reports[reports.length - 1];
+      const latestUnlockItems = this.latestUnlockItemsFromReports(reports);
       const expiresAt = lastRawReport
         ? this.agentWsExpiresAt(lastRawReport, now)
         : now + agentWsStaleTtlMs(this.policySettings.idleIntervalSec);
@@ -2374,7 +2393,11 @@ export class LiveDataDO {
         const isLast = index === reports.length - 1;
         const reportTime = isLast ? now : this.reportTimestamp(rawReport, now);
         if (isLast) {
-          const report = this.updateClientReport(clientId, clientName, hidden, rawReport, reportTime, expiresAt, ws);
+          const hasUnlock = Array.isArray(rawReport.unlock_items) && rawReport.unlock_items.length > 0;
+          const reportForLive = !hasUnlock && latestUnlockItems
+            ? { ...rawReport, unlock_items: latestUnlockItems }
+            : rawReport;
+          const report = this.updateClientReport(clientId, clientName, hidden, reportForLive, reportTime, expiresAt, ws);
           reportsToPersist.push({ report, reportTime });
           this.runBackground('ping_persistence', this.persistPingResultsFromReport(clientId, rawReport, reportTime));
           this.runBackground('website_probe_persistence', this.persistWebsiteProbeResultsFromReport(clientId, rawReport, reportTime));

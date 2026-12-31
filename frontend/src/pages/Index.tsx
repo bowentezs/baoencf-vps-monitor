@@ -311,20 +311,26 @@ export default function Index() {
     };
 
     const loadClients = () => {
+      let dailyTrafficFallbackTriggered = false;
+      const triggerDailyTrafficFallback = () => {
+        if (dailyTrafficFallbackTriggered) return;
+        dailyTrafficFallbackTriggered = true;
+        loadDailyTrafficFallback();
+      };
       fetchPublicBootstrap({ includeHidden: isAuthenticated })
         .then(data => {
           if (!cancelled) {
             if (data.daily_traffic) {
               setDailyTraffic(latestDailyTrafficByClient(data.daily_traffic));
             } else {
-              loadDailyTrafficFallback();
+              triggerDailyTrafficFallback();
             }
           }
           if (data.clients !== undefined) return data.clients;
           throw new Error('Bootstrap clients missing');
         })
         .catch(() => {
-          loadDailyTrafficFallback();
+          triggerDailyTrafficFallback();
           return fetchWithBootstrapRetry(`/api/clients${isAuthenticated ? '?include_hidden=1' : ''}`)
             .then(res => {
               if (!res.ok) throw new Error(`HTTP ${res.status}`);

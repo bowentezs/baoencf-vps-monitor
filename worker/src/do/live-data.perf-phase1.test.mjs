@@ -67,10 +67,15 @@ test('pingPolicyVersion 缓存 SHA-256 结果', () => {
   assert.match(versionFn, /this\.pingPolicyVersionCache\.get\(digestInput\)/);
 });
 
-test('getWebsiteProbeTasks 在无启用任务时通过全局短路缓存避免按节点查库', () => {
+test('getWebsiteProbeTasks 在无启用任务时通过全局短路缓存避免按节点查库，并用 epoch 防脏回写', () => {
   const invalidateFn = sliceBetween(liveDataSource, 'private invalidateWebsiteProbeTasksCache(', 'private async hasActiveAgentWebsiteProbes(');
+  assert.match(invalidateFn, /this\.websiteProbeCacheEpoch \+= 1;/);
   assert.match(invalidateFn, /this\.websiteProbeHasActiveTasks = null;/);
   assert.match(invalidateFn, /this\.websiteProbeHasActiveTasksPending = null;/);
+
+  const hasActiveFn = sliceBetween(liveDataSource, 'private async hasActiveAgentWebsiteProbes(', 'private async getWebsiteProbeTasks(');
+  assert.match(hasActiveFn, /const epoch = this\.websiteProbeCacheEpoch;/);
+  assert.match(hasActiveFn, /if \(this\.websiteProbeCacheEpoch === epoch\)/);
 
   const probeFn = sliceBetween(liveDataSource, 'private async getWebsiteProbeTasks(', 'private activeViewerCount(');
   const shortCircuitIdx = probeFn.indexOf('await this.hasActiveAgentWebsiteProbes(now)');
@@ -78,4 +83,16 @@ test('getWebsiteProbeTasks 在无启用任务时通过全局短路缓存避免�
   assert.notEqual(shortCircuitIdx, -1);
   assert.notEqual(rpcIdx, -1);
   assert.ok(shortCircuitIdx < rpcIdx, 'hasActiveAgentWebsiteProbes 短路检查必须先于按节点查库 RPC');
+  assert.match(probeFn, /const epoch = this\.websiteProbeCacheEpoch;/);
+  assert.match(probeFn, /if \(this\.websiteProbeCacheEpoch === epoch\)/);
+});
+
+test('handleMessage 批量 reports 保留批次内最新非空 unlock_items', () => {
+  const helperFn = sliceBetween(liveDataSource, 'private latestUnlockItemsFromReports(', 'private isUsefulRegion(');
+  assert.match(helperFn, /for \(let index = reports\.length - 1; index >= 0; index -= 1\)/);
+  assert.match(helperFn, /Array\.isArray\(items\) && items\.length > 0/);
+
+  const handleFn = sliceBetween(liveDataSource, 'private async handleMessage(', 'async webSocketMessage(');
+  assert.match(handleFn, /const latestUnlockItems = this\.latestUnlockItemsFromReports\(reports\);/);
+  assert.match(handleFn, /unlock_items: latestUnlockItems/);
 });
