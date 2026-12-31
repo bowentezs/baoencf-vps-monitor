@@ -4954,7 +4954,9 @@ begin
         updated_at = now()
     where uuid = target_uuid
     returning * into recovered;
-    delete from admin_passkeys where user_uuid = target_uuid;
+    if to_regclass('public.admin_passkeys') is not null then
+      execute 'delete from public.admin_passkeys where user_uuid = $1' using target_uuid;
+    end if;
   else
     raise exception 'admin recovery supports exactly one admin user';
   end if;

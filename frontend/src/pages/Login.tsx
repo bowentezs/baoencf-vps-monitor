@@ -120,10 +120,6 @@ export default function Login() {
   };
 
   const handlePasskeyLogin = async () => {
-    if (!username.trim()) {
-      toast.error('请先输入用户名');
-      return;
-    }
     setLoading(true);
     const result = await loginWithPasskey(username.trim());
     setLoading(false);

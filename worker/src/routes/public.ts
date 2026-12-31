@@ -7,7 +7,7 @@ import type { Context } from 'hono';
 import type { Bindings, Variables } from '../index';
 import * as db from '../db/queries';
 import { getDatabase } from '../db/provider';
-import { resolveSupabaseApiKey } from '../db/supabase-api/client';
+import { SupabaseApiError, resolveSupabaseApiKey } from '../db/supabase-api/client';
 import { invalidateAdminSessionCache, validateAdminSession } from '../auth/admin-session';
 import { AuthConfigurationError, generateToken, verifyAdminToken } from '../auth/jwt';
 import { decryptTotpSecret, hashRecoveryCode } from '../auth/mfa';
@@ -15,7 +15,7 @@ import { generateMfaToken, verifyMfaToken } from '../auth/mfa-token';
 import { verifyTotpCode } from '../auth/totp';
 import { hashPassword, needsPasswordRehash, validateAdminPasswordStrength, verifyPassword } from '../auth/password';
 import { generateAuthenticationOptions, verifyAuthenticationResponse } from '@simplewebauthn/server';
-import { isoBase64URL } from '@simplewebauthn/server/helpers';
+import { isoBase64URL, isoUint8Array } from '@simplewebauthn/server/helpers';
 import { MAX_WEBAUTHN_CREDENTIAL_ID_LENGTH, generateWebAuthnChallengeToken, getWebAuthnConfig, verifyWebAuthnChallengeToken } from '../auth/webauthn';
 import {
   clearAdminSessionCookie,
@@ -1422,8 +1422,50 @@ publicRoutes.post('/login/passkey/options', async (c) => {
   if ('response' in parsed) return parsed.response;
 
   const username = typeof parsed.body.username === 'string' ? parsed.body.username.trim() : '';
-  if (!username || username.length > MAX_LOGIN_USERNAME_LENGTH) {
+  if (username.length > MAX_LOGIN_USERNAME_LENGTH) {
     return c.json({ code: 'PASSKEY_INPUT_INVALID', error: '用户名无效' }, 400);
+  }
+
+  let config;
+  try {
+    config = getWebAuthnConfig(c.req.url);
+  } catch {
+    return c.json({ code: 'PASSKEY_UNAVAILABLE', error: '通行密钥需要通过 HTTPS 访问' }, 400);
+  }
+
+  // 无用户名模式：使用 Discoverable Credential，避免暴露账号是否绑定通行密钥。
+  if (!username) {
+    const ipLimited = await publicApiRateLimit(c, 'passkey-options:ip', PASSKEY_OPTIONS_IP_RATE_LIMIT_MAX);
+    if (ipLimited) return ipLimited;
+
+    let options;
+    try {
+      options = await generateAuthenticationOptions({
+        rpID: config.rpID,
+        userVerification: 'required',
+      });
+    } catch (error) {
+      console.error('[auth] failed to generate discoverable passkey options:', sanitizeSetupDiagnosticDetail(error));
+      return c.json({ code: 'PASSKEY_UNAVAILABLE', error: '通行密钥服务暂时不可用' }, 500);
+    }
+
+    try {
+      const challenge = await generateWebAuthnChallengeToken({
+        purpose: 'authentication',
+        challenge: options.challenge,
+        discoverable: true,
+      }, c.env);
+      setWebAuthnChallengeCookie(c, challenge);
+    } catch (error) {
+      if (error instanceof AuthConfigurationError) {
+        console.error('[auth] JWT_SECRET is missing or shorter than 32 bytes');
+        return c.json({ error: '服务端 JWT_SECRET 未正确配置' }, 500);
+      }
+      throw error;
+    }
+
+    c.header('Cache-Control', 'no-store');
+    return c.json({ options });
   }
 
   const limited = await guardPasskeyOptions(c, username);
@@ -1444,13 +1486,6 @@ publicRoutes.post('/login/passkey/options', async (c) => {
   }
   if (passkeys.length === 0) {
     return c.json({ code: 'PASSKEY_UNAVAILABLE', error: '该账号未绑定通行密钥' }, 401);
-  }
-
-  let config;
-  try {
-    config = getWebAuthnConfig(c.req.url);
-  } catch {
-    return c.json({ code: 'PASSKEY_UNAVAILABLE', error: '通行密钥需要通过 HTTPS 访问' }, 400);
   }
 
   let options;
@@ -1518,22 +1553,107 @@ publicRoutes.post('/login/passkey/verify', async (c) => {
   }
 
   const database = getDatabase(c.env);
-  const user = await db.getUserByUuid(database, payload.userId);
-  if (
-    !user ||
-    user.username !== payload.username ||
-    user.session_version !== payload.sessionVersion
-  ) {
-    return c.json({ code: 'PASSKEY_CHALLENGE_INVALID', error: '登录验证已失效，请重新尝试' }, 401);
-  }
-
   const clientIp = getClientIp(c);
-  const buckets = passkeyRateLimitBuckets(clientIp, user.username);
-  const states = await loadLoginRateLimitStates(database, buckets);
-  const retryAfter = getLoginRetryAfterSeconds(states, Date.now());
-  if (retryAfter > 0) {
-    c.header('Retry-After', String(retryAfter));
-    return c.json({ code: 'PASSKEY_RATE_LIMITED', error: `尝试过于频繁，请 ${retryAfter} 秒后再试` }, 429);
+  let user;
+  let passkey;
+  let buckets;
+  let states;
+
+  if ('discoverable' in payload) {
+    const ipBucket = [`passkey:ip:${normalizeIpSubnetKey(clientIp)}`];
+    const ipStates = await loadLoginRateLimitStates(database, ipBucket);
+    const ipRetryAfter = getLoginRetryAfterSeconds(ipStates, Date.now());
+    if (ipRetryAfter > 0) {
+      c.header('Retry-After', String(ipRetryAfter));
+      return c.json({ code: 'PASSKEY_RATE_LIMITED', error: `尝试过于频繁，请 ${ipRetryAfter} 秒后再试` }, 429);
+    }
+
+    try {
+      passkey = await db.getPasskeyByCredentialId(database, response.id);
+    } catch (error) {
+      if (error instanceof SupabaseApiError && error.status === 404) {
+        return c.json({
+          code: 'PASSKEY_DB_UPGRADE_REQUIRED',
+          error: '请先访问 /db-init 更新数据库，或先输入用户名后使用通行密钥登录',
+        }, 503);
+      }
+      console.error('[auth] failed to lookup passkey by credential id:', sanitizeSetupDiagnosticDetail(error));
+      return c.json({ code: 'PASSKEY_UNAVAILABLE', error: '通行密钥服务暂时不可用' }, 500);
+    }
+    if (!passkey) {
+      const failedAt = Date.now();
+      await recordLoginFailure(database, ipBucket, failedAt, ipStates);
+      await auditLoginFailure(database, 'anonymous', clientIp, 'unknown_passkey', failedAt);
+      return c.json({ code: 'PASSKEY_INVALID', error: '通行密钥验证失败' }, 401);
+    }
+
+    user = await db.getUserByUuid(database, passkey.user_uuid);
+    if (!user) {
+      const failedAt = Date.now();
+      await recordLoginFailure(database, ipBucket, failedAt, ipStates);
+      await auditLoginFailure(database, 'anonymous', clientIp, 'unknown_passkey_user', failedAt);
+      return c.json({ code: 'PASSKEY_INVALID', error: '通行密钥验证失败' }, 401);
+    }
+
+    buckets = passkeyRateLimitBuckets(clientIp, user.username);
+    states = await loadLoginRateLimitStates(database, buckets);
+    const retryAfter = getLoginRetryAfterSeconds(states, Date.now());
+    if (retryAfter > 0) {
+      c.header('Retry-After', String(retryAfter));
+      return c.json({ code: 'PASSKEY_RATE_LIMITED', error: `尝试过于频繁，请 ${retryAfter} 秒后再试` }, 429);
+    }
+
+    const userHandle = response.response && typeof response.response === 'object'
+      ? (response.response as { userHandle?: unknown }).userHandle
+      : undefined;
+    if (typeof userHandle === 'string' && userHandle.length > 0) {
+      try {
+        const decodedUserHandle = isoUint8Array.toUTF8String(isoBase64URL.toBuffer(userHandle));
+        if (decodedUserHandle !== user.uuid) {
+          const failedAt = Date.now();
+          await recordLoginFailure(database, buckets, failedAt, states);
+          await auditLoginFailure(database, user.username, clientIp, 'passkey_user_handle_mismatch', failedAt);
+          return c.json({ code: 'PASSKEY_INVALID', error: '通行密钥验证失败' }, 401);
+        }
+      } catch {
+        const failedAt = Date.now();
+        await recordLoginFailure(database, buckets, failedAt, states);
+        await auditLoginFailure(database, user.username, clientIp, 'passkey_user_handle_invalid', failedAt);
+        return c.json({ code: 'PASSKEY_INVALID', error: '通行密钥验证失败' }, 401);
+      }
+    }
+  } else {
+    user = await db.getUserByUuid(database, payload.userId);
+    if (
+      !user ||
+      user.username !== payload.username ||
+      user.session_version !== payload.sessionVersion
+    ) {
+      return c.json({ code: 'PASSKEY_CHALLENGE_INVALID', error: '登录验证已失效，请重新尝试' }, 401);
+    }
+
+    buckets = passkeyRateLimitBuckets(clientIp, user.username);
+    states = await loadLoginRateLimitStates(database, buckets);
+    const retryAfter = getLoginRetryAfterSeconds(states, Date.now());
+    if (retryAfter > 0) {
+      c.header('Retry-After', String(retryAfter));
+      return c.json({ code: 'PASSKEY_RATE_LIMITED', error: `尝试过于频繁，请 ${retryAfter} 秒后再试` }, 429);
+    }
+
+    let passkeys;
+    try {
+      passkeys = await db.getUserPasskeys(database, user.uuid);
+    } catch (error) {
+      console.error('[auth] failed to load passkeys:', sanitizeSetupDiagnosticDetail(error));
+      return c.json({ code: 'PASSKEY_UNAVAILABLE', error: '通行密钥服务暂时不可用' }, 500);
+    }
+    passkey = passkeys.find(item => item.credential_id === response.id);
+    if (!passkey) {
+      const failedAt = Date.now();
+      await recordLoginFailure(database, buckets, failedAt, states);
+      await auditLoginFailure(database, user.username, clientIp, 'unknown_passkey', failedAt);
+      return c.json({ code: 'PASSKEY_INVALID', error: '通行密钥验证失败' }, 401);
+    }
   }
 
   const recordFailure = async (reason: string) => {
@@ -1541,19 +1661,6 @@ publicRoutes.post('/login/passkey/verify', async (c) => {
     await recordLoginFailure(database, buckets, failedAt, states);
     await auditLoginFailure(database, user.username, clientIp, reason, failedAt);
   };
-
-  let passkeys;
-  try {
-    passkeys = await db.getUserPasskeys(database, user.uuid);
-  } catch (error) {
-    console.error('[auth] failed to load passkeys:', sanitizeSetupDiagnosticDetail(error));
-    return c.json({ code: 'PASSKEY_UNAVAILABLE', error: '通行密钥服务暂时不可用' }, 500);
-  }
-  const passkey = passkeys.find(item => item.credential_id === response.id);
-  if (!passkey) {
-    await recordFailure('unknown_passkey');
-    return c.json({ code: 'PASSKEY_INVALID', error: '通行密钥验证失败' }, 401);
-  }
 
   let config;
   try {

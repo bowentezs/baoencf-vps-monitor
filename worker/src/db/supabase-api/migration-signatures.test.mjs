@@ -100,7 +100,9 @@ assert.match(adminPasskeysSql, /alter table public\.admin_passkeys force row lev
 for (const functionName of [
   'cfm_passkey_list',
   'cfm_passkeys_by_user',
+  'cfm_passkey_by_credential_id',
   'cfm_passkey_create',
+  'cfm_passkey_rename',
   'cfm_passkey_delete',
   'cfm_passkey_update_counter',
 ]) {

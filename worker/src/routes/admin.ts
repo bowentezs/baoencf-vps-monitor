@@ -11,7 +11,15 @@ import { decryptTotpSecret, encryptTotpSecret, generateRecoveryCodes, hashRecove
 import { generateMfaSetupToken, generateMfaToken, verifyMfaSetupToken } from '../auth/mfa-token';
 import { generateRegistrationOptions, verifyRegistrationResponse } from '@simplewebauthn/server';
 import { isoBase64URL, isoUint8Array } from '@simplewebauthn/server/helpers';
-import { MAX_WEBAUTHN_CREDENTIAL_ID_LENGTH, generateWebAuthnChallengeToken, getWebAuthnConfig, verifyWebAuthnChallengeToken } from '../auth/webauthn';
+import { SupabaseApiError } from '../db/supabase-api/client';
+import {
+  MAX_PASSKEYS_PER_USER,
+  MAX_WEBAUTHN_CREDENTIAL_ID_LENGTH,
+  generateWebAuthnChallengeToken,
+  getWebAuthnConfig,
+  normalizePreferredAuthenticatorType,
+  verifyWebAuthnChallengeToken,
+} from '../auth/webauthn';
 import { buildTotpUri, generateTotpSecret, verifyTotpCode } from '../auth/totp';
 import { invalidateAdminSessionCache } from '../auth/admin-session';
 import { hashPassword, validateAdminPasswordStrength, verifyPassword } from '../auth/password';
@@ -2821,6 +2829,25 @@ adminRoutes.post('/account/passkeys/options', async (c) => {
   const user = await db.getUserByUuid(database, c.get('userId')!);
   if (!user) return c.json({ error: '用户不存在' }, 404);
 
+  let preferredAuthenticatorType;
+  const rawBody = await readRequestBytesWithLimit(c.req.raw, MAX_ADMIN_JSON_BYTES);
+  if (!rawBody.ok) {
+    return c.json({ error: `请求内容不能超过 ${MAX_ADMIN_JSON_BYTES} 字节` }, 413);
+  }
+  const bodyText = new TextDecoder().decode(rawBody.bytes).trim();
+  if (bodyText.length > 0) {
+    let parsedBody: unknown;
+    try {
+      parsedBody = JSON.parse(bodyText);
+    } catch {
+      return c.json({ error: '请求格式错误' }, 400);
+    }
+    if (!isJsonObjectBody(parsedBody)) {
+      return c.json({ error: '请求内容必须是 JSON 对象' }, 400);
+    }
+    preferredAuthenticatorType = normalizePreferredAuthenticatorType(parsedBody.preferred_authenticator_type);
+  }
+
   let config;
   try {
     config = getWebAuthnConfig(c.req.url);
@@ -2834,6 +2861,9 @@ adminRoutes.post('/account/passkeys/options', async (c) => {
   } catch (error) {
     console.error('[auth] failed to load passkeys:', sanitizeSetupDiagnosticDetail(error));
     return c.json({ error: '无法读取通行密钥' }, 500);
+  }
+  if (passkeys.length >= MAX_PASSKEYS_PER_USER) {
+    return c.json({ error: `最多只能绑定 ${MAX_PASSKEYS_PER_USER} 个通行密钥，请先删除旧密钥` }, 400);
   }
 
   let options;
@@ -2850,9 +2880,10 @@ adminRoutes.post('/account/passkeys/options', async (c) => {
         transports: passkey.transports as PasskeyExcludeCredential['transports'],
       })),
       authenticatorSelection: {
-        residentKey: 'preferred',
+        residentKey: 'required',
         userVerification: 'required',
       },
+      ...(preferredAuthenticatorType ? { preferredAuthenticatorType } : {}),
     });
   } catch (error) {
     console.error('[auth] failed to generate passkey registration options:', sanitizeSetupDiagnosticDetail(error));
@@ -2909,11 +2940,23 @@ adminRoutes.post('/account/passkeys', async (c) => {
   }
   if (
     !payload ||
+    'discoverable' in payload ||
     payload.userId !== user.uuid ||
     payload.username !== user.username ||
     payload.sessionVersion !== user.session_version
   ) {
     return c.json({ error: '绑定验证已失效，请重新开始' }, 401);
+  }
+
+  let existingPasskeys;
+  try {
+    existingPasskeys = await db.getUserPasskeys(database, user.uuid);
+  } catch (error) {
+    console.error('[auth] failed to load passkeys:', sanitizeSetupDiagnosticDetail(error));
+    return c.json({ error: '无法读取通行密钥' }, 500);
+  }
+  if (existingPasskeys.length >= MAX_PASSKEYS_PER_USER) {
+    return c.json({ error: `最多只能绑定 ${MAX_PASSKEYS_PER_USER} 个通行密钥，请先删除旧密钥` }, 400);
   }
 
   let config;
@@ -2938,6 +2981,33 @@ adminRoutes.post('/account/passkeys', async (c) => {
   }
   if (!verification.verified) {
     return c.json({ error: '通行密钥注册验证失败' }, 400);
+  }
+
+  // 通过 RATE_LIMIT DO 原子单次消费注册 challenge，防止 5 分钟窗口内重放提交。
+  if (c.env.RATE_LIMIT) {
+    try {
+      const doId = c.env.RATE_LIMIT.idFromName('webauthn-challenge-nonce');
+      const stub = c.env.RATE_LIMIT.get(doId);
+      const consumeRes = await stub.fetch(new Request('https://do/rate-limit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          bucket: 'webauthn-reg-challenge',
+          ip: payload.challenge,
+          max: 1,
+          windowMs: 5 * 60 * 1000,
+        }),
+      }));
+      if (consumeRes.ok) {
+        const consumeData = await readRateLimitResult(consumeRes, { limit: 1, remaining: 0, retryAfter: 300 });
+        if (consumeData && !consumeData.allowed) {
+          clearWebAuthnChallengeCookie(c);
+          return c.json({ error: '绑定验证已失效，请重新开始' }, 401);
+        }
+      }
+    } catch {
+      // DO 临时不可用时回退由数据库 credential_id 唯一约束保护
+    }
   }
 
   const credential = verification.registrationInfo.credential;
@@ -2974,6 +3044,42 @@ adminRoutes.post('/account/passkeys', async (c) => {
     },
     passkeys,
   });
+});
+
+adminRoutes.post('/account/passkeys/rename', async (c) => {
+  const parsed = await readAdminJsonObject(c);
+  if (!parsed.ok) return parsed.response;
+
+  const id = typeof parsed.body.id === 'string' ? parsed.body.id.trim() : '';
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+    return c.json({ error: '通行密钥 ID 无效' }, 400);
+  }
+  const name = typeof parsed.body.name === 'string' ? parsed.body.name.trim() : '';
+  if (!name || name.length > 64 || /[\u0000-\u001F\u007F]/.test(name)) {
+    return c.json({ error: '通行密钥名称需为 1-64 个有效字符' }, 400);
+  }
+
+  const database = getDatabase(c.env);
+  const user = await db.getUserByUuid(database, c.get('userId')!);
+  if (!user) return c.json({ error: '用户不存在' }, 404);
+
+  let renamed = false;
+  try {
+    renamed = await db.renameUserPasskey(database, user.uuid, id, name);
+  } catch (error) {
+    if (error instanceof SupabaseApiError && error.status === 404) {
+      return c.json({ error: '数据库尚未升级，请先访问 /db-init 更新数据库' }, 503);
+    }
+    console.error('[auth] failed to rename passkey:', sanitizeSetupDiagnosticDetail(error));
+    return c.json({ error: '重命名通行密钥失败' }, 500);
+  }
+  if (!renamed) {
+    return c.json({ error: '通行密钥不存在' }, 404);
+  }
+
+  await db.insertAuditLog(database, user.username, 'passkey_renamed', `重命名通行密钥: ${name}`);
+  const passkeys = await db.listUserPasskeys(database, user.uuid);
+  return c.json({ success: true, passkeys });
 });
 
 adminRoutes.post('/account/passkeys/delete', async (c) => {

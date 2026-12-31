@@ -185,11 +185,27 @@ export async function getUserPasskeys(
   return sba.getSupabaseUserPasskeys(database.env, userUuid);
 }
 
+export async function getPasskeyByCredentialId(
+  database: QueryDatabase,
+  credentialId: string,
+): Promise<t.AdminPasskey | null> {
+  return sba.getSupabasePasskeyByCredentialId(database.env, credentialId);
+}
+
 export async function createUserPasskey(
   database: QueryDatabase,
   input: t.AdminPasskeyInput,
 ): Promise<t.AdminPasskey | null> {
   return sba.createSupabaseUserPasskey(database.env, input);
+}
+
+export async function renameUserPasskey(
+  database: QueryDatabase,
+  userUuid: string,
+  id: string,
+  name: string,
+): Promise<boolean> {
+  return sba.renameSupabaseUserPasskey(database.env, userUuid, id, name);
 }
 
 export async function deleteUserPasskey(

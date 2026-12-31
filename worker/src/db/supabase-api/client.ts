@@ -985,6 +985,15 @@ export function getSupabaseUserPasskeys(
   });
 }
 
+export function getSupabasePasskeyByCredentialId(
+  env: SupabaseApiEnv,
+  credentialId: string,
+): Promise<AdminPasskey | null> {
+  return callSupabaseRpc<AdminPasskey | null>(env, 'cfm_passkey_by_credential_id', {
+    input_credential_id: credentialId,
+  });
+}
+
 export function createSupabaseUserPasskey(
   env: SupabaseApiEnv,
   input: AdminPasskeyInput,
@@ -997,6 +1006,19 @@ export function createSupabaseUserPasskey(
     input_transports: input.transports,
     input_name: input.name,
     input_aaguid: input.aaguid,
+  });
+}
+
+export function renameSupabaseUserPasskey(
+  env: SupabaseApiEnv,
+  userUuid: string,
+  id: string,
+  name: string,
+): Promise<boolean> {
+  return callSupabaseRpc<boolean>(env, 'cfm_passkey_rename', {
+    input_user_uuid: userUuid,
+    input_id: id,
+    input_name: name,
   });
 }
 

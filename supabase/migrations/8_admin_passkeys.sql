@@ -116,6 +116,40 @@ exception
 end;
 $$;
 
+create or replace function public.cfm_passkey_by_credential_id(input_credential_id text)
+returns jsonb
+language sql
+stable
+set search_path = public
+as $$
+  select to_jsonb(p)
+  from admin_passkeys p
+  where p.credential_id = input_credential_id
+  limit 1;
+$$;
+
+create or replace function public.cfm_passkey_rename(
+  input_user_uuid text,
+  input_id uuid,
+  input_name text
+)
+returns boolean
+language plpgsql
+set search_path = public
+as $$
+begin
+  if nullif(trim(coalesce(input_name, '')), '') is null then
+    raise exception 'passkey name is required';
+  end if;
+
+  update admin_passkeys
+  set name = left(trim(input_name), 64)
+  where id = input_id
+    and user_uuid = input_user_uuid;
+  return found;
+end;
+$$;
+
 create or replace function public.cfm_passkey_delete(input_user_uuid text, input_id uuid)
 returns boolean
 language plpgsql
@@ -164,6 +198,16 @@ revoke all on function public.cfm_passkey_create(text, text, text, bigint, jsonb
 revoke all on function public.cfm_passkey_create(text, text, text, bigint, jsonb, text, text) from authenticated;
 grant execute on function public.cfm_passkey_create(text, text, text, bigint, jsonb, text, text) to service_role;
 
+revoke all on function public.cfm_passkey_by_credential_id(text) from public;
+revoke all on function public.cfm_passkey_by_credential_id(text) from anon;
+revoke all on function public.cfm_passkey_by_credential_id(text) from authenticated;
+grant execute on function public.cfm_passkey_by_credential_id(text) to service_role;
+
+revoke all on function public.cfm_passkey_rename(text, uuid, text) from public;
+revoke all on function public.cfm_passkey_rename(text, uuid, text) from anon;
+revoke all on function public.cfm_passkey_rename(text, uuid, text) from authenticated;
+grant execute on function public.cfm_passkey_rename(text, uuid, text) to service_role;
+
 revoke all on function public.cfm_passkey_delete(text, uuid) from public;
 revoke all on function public.cfm_passkey_delete(text, uuid) from anon;
 revoke all on function public.cfm_passkey_delete(text, uuid) from authenticated;
@@ -175,7 +219,7 @@ revoke all on function public.cfm_passkey_update_counter(text, text, bigint) fro
 grant execute on function public.cfm_passkey_update_counter(text, text, bigint) to service_role;
 
 insert into settings (key, value)
-values ('schema_bootstrap_version', 'postgres-2026-11-09-admin-passkeys')
+values ('schema_bootstrap_version', 'postgres-2026-12-31-admin-passkeys-v2')
 on conflict (key) do update set value = excluded.value;
 
 notify pgrst, 'reload schema';

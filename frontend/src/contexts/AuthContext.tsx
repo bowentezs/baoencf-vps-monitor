@@ -14,7 +14,7 @@ import { normalizeAuthUser, shouldCheckAdminSessionOnLoad, shouldClearAuthForSta
 interface AuthContextType {
   user: User | null;
   login: (username: string, password: string) => Promise<LoginResult>;
-  loginWithPasskey: (username: string) => Promise<LoginResult>;
+  loginWithPasskey: (username?: string) => Promise<LoginResult>;
   completeMfaLogin: (challenge: string, method: MfaMethod, code: string) => Promise<LoginResult>;
   logout: () => void;
   updateUser: (nextUser: Partial<User>) => void;
@@ -132,13 +132,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [finishLogin]);
 
-  const loginWithPasskey = useCallback(async (username: string): Promise<LoginResult> => {
+  const loginWithPasskey = useCallback(async (username?: string): Promise<LoginResult> => {
     try {
+      const normalizedUsername = (username || '').trim();
       const optionsRes = await fetch(`${API_BASE}/login/passkey/options`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'same-origin',
-        body: JSON.stringify({ username }),
+        body: JSON.stringify(normalizedUsername ? { username: normalizedUsername } : {}),
       });
       const optionsData = await readJson(optionsRes);
       if (!optionsRes.ok) {

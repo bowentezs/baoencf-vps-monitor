@@ -8,15 +8,18 @@ import {
   Dialog,
   Flex,
   Heading,
+  SegmentedControl,
   Tabs,
   Text,
   TextField,
 } from '@radix-ui/themes';
 import {
+  Check,
   Copy,
   Download,
   Fingerprint,
   KeyRound,
+  Pencil,
   QrCode,
   RefreshCw,
   Save,
@@ -24,6 +27,7 @@ import {
   ShieldOff,
   Trash2,
   User,
+  X,
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import { toast } from 'sonner';
@@ -53,6 +57,8 @@ type PasskeySummary = {
   transports?: string[];
 };
 
+type PasskeyDevicePreference = 'auto' | 'localDevice' | 'remoteDevice' | 'securityKey';
+
 export default function AdminAccount() {
   const apiFetch = useApi();
   const { user, updateUser } = useAuth();
@@ -75,7 +81,11 @@ export default function AdminAccount() {
   const [passkeys, setPasskeys] = useState<PasskeySummary[]>([]);
   const [passkeysLoading, setPasskeysLoading] = useState(false);
   const [passkeyName, setPasskeyName] = useState('');
+  const [passkeyDevicePreference, setPasskeyDevicePreference] = useState<PasskeyDevicePreference>('auto');
   const [addingPasskey, setAddingPasskey] = useState(false);
+  const [editingPasskeyId, setEditingPasskeyId] = useState<string | null>(null);
+  const [editingPasskeyName, setEditingPasskeyName] = useState('');
+  const [renamingPasskey, setRenamingPasskey] = useState(false);
   const [pendingPasskeyDelete, setPendingPasskeyDelete] = useState<PasskeySummary | null>(null);
 
   useEffect(() => {
@@ -254,7 +264,12 @@ export default function AdminAccount() {
     }
     setAddingPasskey(true);
     try {
-      const optionsResult = await apiFetch('/admin/account/passkeys/options', { method: 'POST' });
+      const optionsResult = await apiFetch('/admin/account/passkeys/options', {
+        method: 'POST',
+        body: JSON.stringify({
+          preferred_authenticator_type: passkeyDevicePreference,
+        }),
+      });
       let credential;
       try {
         credential = await startRegistration({ optionsJSON: optionsResult.options });
@@ -279,6 +294,43 @@ export default function AdminAccount() {
     }
   };
 
+  const startRenamePasskey = (passkey: PasskeySummary) => {
+    setEditingPasskeyId(passkey.id);
+    setEditingPasskeyName(passkey.name);
+  };
+
+  const cancelRenamePasskey = () => {
+    setEditingPasskeyId(null);
+    setEditingPasskeyName('');
+  };
+
+  const savePasskeyRename = async () => {
+    if (!editingPasskeyId) return;
+    const nextName = editingPasskeyName.trim();
+    if (!nextName) {
+      toast.error('通行密钥名称不能为空');
+      return;
+    }
+    if (nextName.length > 64) {
+      toast.error('通行密钥名称不能超过 64 个字符');
+      return;
+    }
+    setRenamingPasskey(true);
+    try {
+      const result = await apiFetch('/admin/account/passkeys/rename', {
+        method: 'POST',
+        body: JSON.stringify({ id: editingPasskeyId, name: nextName }),
+      });
+      setPasskeys(Array.isArray(result.passkeys) ? result.passkeys : []);
+      cancelRenamePasskey();
+      toast.success('通行密钥名称已更新');
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '重命名通行密钥失败');
+    } finally {
+      setRenamingPasskey(false);
+    }
+  };
+
   const deletePasskey = async () => {
     const target = pendingPasskeyDelete;
     if (!target) return;
@@ -290,6 +342,9 @@ export default function AdminAccount() {
         body: JSON.stringify({ id: target.id }),
       });
       setPasskeys(Array.isArray(result.passkeys) ? result.passkeys : []);
+      if (editingPasskeyId === target.id) {
+        cancelRenamePasskey();
+      }
       toast.success('通行密钥已删除');
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '删除通行密钥失败');
@@ -305,7 +360,10 @@ export default function AdminAccount() {
       </Flex>
 
       <Flex className="admin-subnav-action-row" justify="between" align="center" wrap="wrap" gap="3" mb="3">
-        <Tabs.Root value={activeTab} onValueChange={(value) => setActiveTab(value as AccountTab)}>
+        <Tabs.Root value={activeTab} onValueChange={(value) => {
+          cancelRenamePasskey();
+          setActiveTab(value as AccountTab);
+        }}>
           <Tabs.List className="admin-subnav-row">
             <Tabs.Trigger value="username">更改用户名</Tabs.Trigger>
             <Tabs.Trigger value="password">更改密码</Tabs.Trigger>
@@ -483,22 +541,74 @@ export default function AdminAccount() {
                 <Text size="2" color="gray">尚未绑定通行密钥。绑定后可以不用密码直接登录。</Text>
               ) : (
                 <Flex direction="column" gap="2">
-                  {passkeys.map((passkey) => (
-                    <Flex key={passkey.id} justify="between" align="center" gap="3" style={{ padding: '8px 0', borderBottom: '1px solid var(--gray-a4)' }}>
-                      <Box>
-                        <Text size="2" weight="bold">{passkey.name}</Text>
-                        <Text size="1" color="gray" style={{ display: 'block' }}>
-                          创建：{new Date(passkey.created_at).toLocaleString()}
-                          {passkey.last_used_at ? ` · 最近使用：${new Date(passkey.last_used_at).toLocaleString()}` : ''}
-                        </Text>
-                      </Box>
-                      <Button color="red" variant="soft" size="1" onClick={() => setPendingPasskeyDelete(passkey)} disabled={passkeysLoading}>
-                        <Trash2 size={14} />删除
-                      </Button>
-                    </Flex>
-                  ))}
+                  {passkeys.map((passkey) => {
+                    const isEditing = editingPasskeyId === passkey.id;
+                    return (
+                      <Flex key={passkey.id} justify="between" align="center" gap="3" wrap="wrap" style={{ padding: '8px 0', borderBottom: '1px solid var(--gray-a4)' }}>
+                        <Box style={{ flex: '1 1 220px' }}>
+                          {isEditing ? (
+                            <Flex gap="2" align="center" wrap="wrap">
+                              <TextField.Root
+                                size="1"
+                                value={editingPasskeyName}
+                                maxLength={64}
+                                autoFocus
+                                disabled={renamingPasskey}
+                                onChange={(event) => setEditingPasskeyName(event.target.value)}
+                                onKeyDown={(event) => {
+                                  if (event.key === 'Enter') {
+                                    event.preventDefault();
+                                    void savePasskeyRename();
+                                  } else if (event.key === 'Escape') {
+                                    event.preventDefault();
+                                    cancelRenamePasskey();
+                                  }
+                                }}
+                                style={{ flex: '1 1 180px' }}
+                              />
+                              <Button size="1" onClick={() => void savePasskeyRename()} disabled={renamingPasskey}>
+                                <Check size={14} />保存
+                              </Button>
+                              <Button size="1" variant="soft" color="gray" onClick={cancelRenamePasskey} disabled={renamingPasskey}>
+                                <X size={14} />取消
+                              </Button>
+                            </Flex>
+                          ) : (
+                            <Text size="2" weight="bold">{passkey.name}</Text>
+                          )}
+                          <Text size="1" color="gray" style={{ display: 'block' }}>
+                            创建：{new Date(passkey.created_at).toLocaleString()}
+                            {passkey.last_used_at ? ` · 最近使用：${new Date(passkey.last_used_at).toLocaleString()}` : ''}
+                          </Text>
+                        </Box>
+                        {!isEditing && (
+                          <Flex gap="2">
+                            <Button variant="soft" size="1" onClick={() => startRenamePasskey(passkey)} disabled={passkeysLoading || renamingPasskey}>
+                              <Pencil size={14} />重命名
+                            </Button>
+                            <Button color="red" variant="soft" size="1" onClick={() => setPendingPasskeyDelete(passkey)} disabled={passkeysLoading || renamingPasskey}>
+                              <Trash2 size={14} />删除
+                            </Button>
+                          </Flex>
+                        )}
+                      </Flex>
+                    );
+                  })}
                 </Flex>
               )}
+
+              <Flex direction="column" gap="2">
+                <Text size="2" weight="bold">绑定设备偏好</Text>
+                <SegmentedControl.Root
+                  value={passkeyDevicePreference}
+                  onValueChange={(value) => setPasskeyDevicePreference(value as PasskeyDevicePreference)}
+                >
+                  <SegmentedControl.Item value="auto">自动</SegmentedControl.Item>
+                  <SegmentedControl.Item value="localDevice">本机设备</SegmentedControl.Item>
+                  <SegmentedControl.Item value="remoteDevice">手机扫码</SegmentedControl.Item>
+                  <SegmentedControl.Item value="securityKey">安全密钥</SegmentedControl.Item>
+                </SegmentedControl.Root>
+              </Flex>
 
               <Flex gap="2" wrap="wrap" align="end">
                 <label style={{ flex: '1 1 240px' }}>
@@ -506,6 +616,7 @@ export default function AdminAccount() {
                   <TextField.Root
                     className="admin-account-input"
                     value={passkeyName}
+                    maxLength={64}
                     placeholder="例如：Windows Hello / MacBook Touch ID"
                     onChange={(event) => setPasskeyName(event.target.value)}
                   />
@@ -516,7 +627,7 @@ export default function AdminAccount() {
               </Flex>
 
               <Text size="1" color="gray">
-                添加时需要通过一次 TOTP 确认（如果已启用）。通行密钥只保存在你的设备或密码管理器中，服务器只保存公钥。
+                添加时需要通过一次 TOTP 确认（如果已启用）。通行密钥只保存在你的设备或密码管理器中，服务器只保存公钥。若 Chrome 提示无法连接 Google 密码管理工具，可先选择「本机设备」或在弹窗中点击「换个通行密钥」。
               </Text>
             </Flex>
           )}
