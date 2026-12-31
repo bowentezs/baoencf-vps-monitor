@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -25,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -381,12 +383,13 @@ type serverMessage struct {
 type agentPolicy = serverMessage
 
 type reportPreparer struct {
-	lastNetUp          int64
-	lastNetDown        int64
-	lastNetCountersRaw bool
-	lastTimestampMs    int64
-	lastBasicInfoAt    time.Time
-	ready              bool
+	lastNetUp           int64
+	lastNetDown         int64
+	lastNetCountersRaw  bool
+	lastTimestampMs     int64
+	lastBasicInfoAt     time.Time
+	lastUnlockSignature string
+	ready               bool
 }
 
 type pingReportState struct {
@@ -444,6 +447,17 @@ func main() {
 		log.Fatal("missing token: pass --token or set CF_MONITOR_TOKEN")
 	}
 	trafficTracker = newTrafficResetTracker(trafficResetDay, trafficCounterScope())
+	trafficTracker.saveInterval = 60 * time.Second
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		if trafficTracker != nil {
+			trafficTracker.flush()
+		}
+		os.Exit(0)
+	}()
 
 	log.Printf("CF VPS Monitor Agent %s", Version)
 	log.Printf("server: %s", serverURL)
@@ -590,13 +604,24 @@ func parseNvidiaGPUOutput(output string) ([]string, []GPUInfo) {
 	return names, details
 }
 
+var (
+	nvidiaSmiOnce sync.Once
+	nvidiaSmiPath string
+	rocmSmiOnce   sync.Once
+	rocmSmiPath   string
+)
+
 func detectNvidiaGPU() ([]string, []GPUInfo) {
-	nvidiaSmi, err := exec.LookPath("nvidia-smi")
-	if err != nil {
+	nvidiaSmiOnce.Do(func() {
+		if path, err := exec.LookPath("nvidia-smi"); err == nil {
+			nvidiaSmiPath = path
+		}
+	})
+	if nvidiaSmiPath == "" {
 		return nil, nil
 	}
 
-	cmd := exec.Command(nvidiaSmi,
+	cmd := exec.Command(nvidiaSmiPath,
 		"--query-gpu=index,name,memory.total,memory.used,utilization.gpu,temperature.gpu",
 		"--format=csv,noheader,nounits",
 	)
@@ -711,12 +736,16 @@ func parseAMDGPUOutput(output string) ([]string, []GPUInfo) {
 }
 
 func detectAMDGPU() ([]string, []GPUInfo) {
-	rocmSmi, err := exec.LookPath("rocm-smi")
-	if err != nil {
+	rocmSmiOnce.Do(func() {
+		if path, err := exec.LookPath("rocm-smi"); err == nil {
+			rocmSmiPath = path
+		}
+	})
+	if rocmSmiPath == "" {
 		return nil, nil
 	}
 
-	cmd := exec.Command(rocmSmi, "--showproductname", "--showmeminfo", "vram", "--showuse", "--showtemp")
+	cmd := exec.Command(rocmSmiPath, "--showproductname", "--showmeminfo", "vram", "--showuse", "--showtemp")
 	output, err := cmd.Output()
 	if err != nil {
 		log.Printf("rocm-smi query failed: %v", err)
@@ -1124,17 +1153,7 @@ func executeHTTPPing(target string) float64 {
 	}
 
 	start := time.Now()
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, err
-		}
-		return dialPublicTCP(ctx, network, host, port, 5*time.Second)
-	}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Timeout: 5 * time.Second, Transport: transport, CheckRedirect: boundedPublicRedirectPolicy}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: sharedPublicHTTPTransport(), CheckRedirect: boundedPublicRedirectPolicy}
 	resp, err := client.Get(parsed.String())
 	elapsed := time.Since(start).Milliseconds()
 
@@ -1209,8 +1228,7 @@ func executeWebsiteHTTPProbe(task WebsiteProbeTask) WebsiteProbeResult {
 	} else if timeout > 30*time.Second {
 		timeout = 30 * time.Second
 	}
-	client := &http.Client{Timeout: timeout, Transport: publicHTTPTransport(timeout), CheckRedirect: boundedPublicRedirectPolicy}
-	defer client.CloseIdleConnections()
+	client := &http.Client{Timeout: timeout, Transport: sharedPublicHTTPTransport(), CheckRedirect: boundedPublicRedirectPolicy}
 	return executeWebsiteHTTPProbeWithClient(task, client)
 }
 
@@ -1255,6 +1273,21 @@ func boundedPublicRedirectPolicy(req *http.Request, via []*http.Request) error {
 		return errors.New("blocked non-http redirect")
 	}
 	return nil
+}
+
+var (
+	publicHTTPTransportOnce   sync.Once
+	cachedPublicHTTPTransport *http.Transport
+)
+
+func sharedPublicHTTPTransport() *http.Transport {
+	publicHTTPTransportOnce.Do(func() {
+		cachedPublicHTTPTransport = publicHTTPTransport(10 * time.Second)
+		cachedPublicHTTPTransport.MaxIdleConns = 64
+		cachedPublicHTTPTransport.MaxIdleConnsPerHost = 8
+		cachedPublicHTTPTransport.IdleConnTimeout = 60 * time.Second
+	})
+	return cachedPublicHTTPTransport
 }
 
 func publicHTTPTransport(timeout time.Duration) *http.Transport {
@@ -1962,7 +1995,19 @@ func mergeMemorySnapshot(procMem memorySnapshot, cgroup memorySnapshot, containe
 	return snapshot
 }
 
+var (
+	linuxContainerOnce sync.Once
+	linuxContainerVal  bool
+)
+
 func isLinuxContainer() bool {
+	linuxContainerOnce.Do(func() {
+		linuxContainerVal = detectLinuxContainer()
+	})
+	return linuxContainerVal
+}
+
+func detectLinuxContainer() bool {
 	if data, err := os.ReadFile("/proc/self/cgroup"); err == nil && detectContainerFromCgroup(string(data)) != "" {
 		return true
 	}
@@ -2208,7 +2253,35 @@ func diskDeviceID(partition disk.PartitionStat) string {
 	return partition.Device
 }
 
+var (
+	diskUsageCacheMu sync.Mutex
+	diskUsageCacheAt time.Time
+	diskUsageUsed    int64
+	diskUsageTotal   int64
+)
+
+const diskUsageCacheTTL = 30 * time.Second
+
 func diskUsageTotals() (int64, int64) {
+	now := time.Now()
+	diskUsageCacheMu.Lock()
+	if !diskUsageCacheAt.IsZero() && now.Sub(diskUsageCacheAt) < diskUsageCacheTTL {
+		used, total := diskUsageUsed, diskUsageTotal
+		diskUsageCacheMu.Unlock()
+		return used, total
+	}
+	diskUsageCacheMu.Unlock()
+
+	used, total := diskUsageTotalsUncached()
+	diskUsageCacheMu.Lock()
+	diskUsageUsed = used
+	diskUsageTotal = total
+	diskUsageCacheAt = now
+	diskUsageCacheMu.Unlock()
+	return used, total
+}
+
+func diskUsageTotalsUncached() (int64, int64) {
 	partitions, err := disk.Partitions(true)
 	if err != nil {
 		return 0, 0
@@ -2315,13 +2388,21 @@ func processCount() int {
 }
 
 func processCountFromProc(root string) int {
-	entries, err := os.ReadDir(root)
+	dir, err := os.Open(root)
+	if err != nil {
+		return 0
+	}
+	defer dir.Close()
+	names, err := dir.Readdirnames(-1)
 	if err != nil {
 		return 0
 	}
 	count := 0
-	for _, entry := range entries {
-		if _, err := strconv.ParseInt(entry.Name(), 10, 64); err == nil {
+	for _, name := range names {
+		if len(name) == 0 || name[0] < '0' || name[0] > '9' {
+			continue
+		}
+		if _, err := strconv.ParseInt(name, 10, 64); err == nil {
 			count++
 		}
 	}
@@ -2410,12 +2491,15 @@ type trafficResetState struct {
 }
 
 type trafficResetTracker struct {
-	mu        sync.Mutex
-	resetDay  int
-	scope     string
-	statePath string
-	state     trafficResetState
-	loaded    bool
+	mu           sync.Mutex
+	resetDay     int
+	scope        string
+	statePath    string
+	state        trafficResetState
+	loaded       bool
+	dirty        bool
+	lastSavedAt  time.Time
+	saveInterval time.Duration
 }
 
 func normalizeTrafficResetDay(day int) int {
@@ -2487,12 +2571,47 @@ func actualTrafficResetDate(year int, month time.Month, resetDay int, location *
 	return firstDayOfNextMonth
 }
 
+var (
+	bootTimeOnce sync.Once
+	bootTimeUnix uint64
+)
+
 func trafficBootTime(now time.Time) time.Time {
-	info, err := host.Info()
-	if err != nil || info.BootTime == 0 {
+	bootTimeOnce.Do(func() {
+		if info, err := host.Info(); err == nil && info.BootTime != 0 {
+			bootTimeUnix = info.BootTime
+		}
+	})
+	if bootTimeUnix == 0 {
 		return time.Time{}
 	}
-	return time.Unix(int64(info.BootTime), 0).In(now.Location())
+	return time.Unix(int64(bootTimeUnix), 0).In(now.Location())
+}
+
+func parseProcUptimeSec(raw string) int64 {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 {
+		return 0
+	}
+	val, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil || val < 0 {
+		return 0
+	}
+	return int64(val)
+}
+
+func readSystemUptimeSec() int64 {
+	if runtime.GOOS == "linux" {
+		if data, err := os.ReadFile("/proc/uptime"); err == nil {
+			if sec := parseProcUptimeSec(string(data)); sec > 0 {
+				return sec
+			}
+		}
+	}
+	if hostInfo, err := host.Info(); err == nil {
+		return int64(hostInfo.Uptime)
+	}
+	return 0
 }
 
 func rawTrafficCoversPeriod(periodStart time.Time, now time.Time, bootedAt time.Time) bool {
@@ -2544,7 +2663,7 @@ func (t *trafficResetTracker) adjustSinceBoot(rawUp int64, rawDown int64, now ti
 		t.state.LastBootUnix = bootUnix
 		t.state.BaselineUp = 0
 		t.state.BaselineDown = 0
-		t.save()
+		t.saveIfDue(now, true)
 		return t.state.PeriodUp, t.state.PeriodDown
 	}
 	if t.state.ResetDay == t.resetDay && t.state.Period == period && t.state.Scope == t.scope && rawCoversPeriod &&
@@ -2557,7 +2676,7 @@ func (t *trafficResetTracker) adjustSinceBoot(rawUp int64, rawDown int64, now ti
 		t.state.LastBootUnix = bootUnix
 		t.state.BaselineUp = 0
 		t.state.BaselineDown = 0
-		t.save()
+		t.saveIfDue(now, false)
 		return t.state.PeriodUp, t.state.PeriodDown
 	}
 	if t.state.LastRawUp == 0 && t.state.LastRawDown == 0 && (t.state.BaselineUp != 0 || t.state.BaselineDown != 0) {
@@ -2582,7 +2701,7 @@ func (t *trafficResetTracker) adjustSinceBoot(rawUp int64, rawDown int64, now ti
 		t.state.LastBootUnix = bootUnix
 		t.state.BaselineUp = 0
 		t.state.BaselineDown = 0
-		t.save()
+		t.saveIfDue(now, true)
 		return t.state.PeriodUp, t.state.PeriodDown
 	}
 
@@ -2602,7 +2721,7 @@ func (t *trafficResetTracker) adjustSinceBoot(rawUp int64, rawDown int64, now ti
 			PeriodDown:   periodDown,
 			LastBootUnix: bootUnix,
 		}
-		t.save()
+		t.saveIfDue(now, true)
 		log.Printf("traffic tracker initialized for period %s", period)
 		return periodUp, periodDown
 	}
@@ -2632,6 +2751,13 @@ func (t *trafficResetTracker) adjustSinceBoot(rawUp int64, rawDown int64, now ti
 		t.state.PeriodUp = deltaUp
 		t.state.PeriodDown = deltaDown
 		log.Printf("traffic period rotated to %s", period)
+		t.state.ResetDay = t.resetDay
+		t.state.Scope = t.scope
+		t.state.LastRawUp = rawUp
+		t.state.LastRawDown = rawDown
+		t.state.LastBootUnix = bootUnix
+		t.saveIfDue(now, true)
+		return t.state.PeriodUp, t.state.PeriodDown
 	} else {
 		t.state.PeriodUp += deltaUp
 		t.state.PeriodDown += deltaDown
@@ -2642,8 +2768,31 @@ func (t *trafficResetTracker) adjustSinceBoot(rawUp int64, rawDown int64, now ti
 	t.state.LastRawUp = rawUp
 	t.state.LastRawDown = rawDown
 	t.state.LastBootUnix = bootUnix
-	t.save()
+	t.saveIfDue(now, false)
 	return t.state.PeriodUp, t.state.PeriodDown
+}
+
+func (t *trafficResetTracker) saveIfDue(now time.Time, force bool) {
+	t.dirty = true
+	if force || t.saveInterval <= 0 || t.lastSavedAt.IsZero() || now.Sub(t.lastSavedAt) >= t.saveInterval {
+		t.save()
+		t.dirty = false
+		t.lastSavedAt = now
+	}
+}
+
+func (t *trafficResetTracker) flush() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.dirty {
+		return
+	}
+	t.save()
+	t.dirty = false
+	t.lastSavedAt = time.Now()
 }
 
 func (t *trafficResetTracker) load() {
@@ -2932,9 +3081,7 @@ func collectReportWithInterval(intervalSec int) Report {
 	}
 	r.ProcessCount = processCount()
 	r.Connections, r.ConnectionsUdp = connectionsCount()
-	if hostInfo, err := host.Info(); err == nil {
-		r.Uptime = int64(hostInfo.Uptime)
-	}
+	r.Uptime = readSystemUptimeSec()
 
 	// GPU details
 	gpuDetailsMu.Lock()
@@ -2967,10 +3114,34 @@ func (p *reportPreparer) prepare() Report {
 	return p.prepareForInterval(time.Duration(reportInterval) * time.Second)
 }
 
+func unlockItemsSignature(items []UnlockItem) string {
+	if len(items) == 0 {
+		return ""
+	}
+	data, err := json.Marshal(items)
+	if err != nil {
+		return ""
+	}
+	return shortHash(string(data))
+}
+
+func (p *reportPreparer) dedupeUnlockItems(report *Report) {
+	if p == nil || report == nil || len(report.UnlockItems) == 0 {
+		return
+	}
+	sig := unlockItemsSignature(report.UnlockItems)
+	if sig != "" && sig == p.lastUnlockSignature {
+		report.UnlockItems = nil
+		return
+	}
+	p.lastUnlockSignature = sig
+}
+
 func (p *reportPreparer) prepareForInterval(interval time.Duration) Report {
 	intervalSec := intervalSeconds(interval)
 	report := collectReportWithInterval(intervalSec)
 	prepared := p.prepareReportForInterval(report, intervalSec)
+	p.dedupeUnlockItems(&prepared)
 	p.attachBasicInfoIfDue(&prepared, time.Now())
 	return prepared
 }

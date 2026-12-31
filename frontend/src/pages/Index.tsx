@@ -248,7 +248,7 @@ export default function Index() {
   const [websitesLoading, setWebsitesLoading] = useState(monitorMode === 'websites' && websites.length === 0);
   const [websitesError, setWebsitesError] = useState<string | null>(null);
   const [websitePeriodHours, setWebsitePeriodHours] = useState(24);
-  const [dailyTraffic, setDailyTraffic] = useState(() => latestDailyTrafficByClient(null));
+  const [dailyTraffic, setDailyTraffic] = useState(() => latestDailyTrafficByClient(initialBootstrap?.daily_traffic || null));
   const offlinePosition = useMemo(loadOfflinePosition, []);
 
   const handleWebsitePeriodChange = (hours: number) => {
@@ -257,13 +257,13 @@ export default function Index() {
     setWebsitePeriodHours(hours);
   };
 
-  // Load client list
+  // Load daily traffic summary (bootstrap supplies initial snapshot; refresh every 120s).
   useEffect(() => {
     let cancelled = false;
     if (authLoading || monitorMode !== 'servers') return () => { cancelled = true; };
     const loadDailyTraffic = () => {
       const suffix = isAuthenticated ? '&include_hidden=1' : '';
-      fetchWithBootstrapRetry(`/api/traffic/daily?days=1${suffix}`, { cache: 'no-store' })
+      fetchWithBootstrapRetry(`/api/traffic/daily?days=1${suffix}`, isAuthenticated ? { cache: 'no-store' } : undefined)
         .then((response) => {
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
           return response.json();
@@ -272,13 +272,15 @@ export default function Index() {
           if (!cancelled) setDailyTraffic(latestDailyTrafficByClient(normalizeDailyTrafficResponse(payload)));
         })
         .catch(() => {
-          if (!cancelled) setDailyTraffic({});
+          // Keep existing daily traffic snapshot on transient fetch failures.
         });
     };
-    loadDailyTraffic();
-    const timer = window.setInterval(loadDailyTraffic, 30_000);
+    if (!initialBootstrap?.daily_traffic || isAuthenticated) {
+      loadDailyTraffic();
+    }
+    const timer = window.setInterval(loadDailyTraffic, 120_000);
     return () => { cancelled = true; window.clearInterval(timer); };
-  }, [authLoading, isAuthenticated, monitorMode]);
+  }, [authLoading, initialBootstrap?.daily_traffic, isAuthenticated, monitorMode]);
 
   useEffect(() => {
     let cancelled = false;
@@ -299,6 +301,9 @@ export default function Index() {
     const loadClients = () => {
       fetchPublicBootstrap({ includeHidden: isAuthenticated })
         .then(data => {
+          if (!cancelled && data.daily_traffic) {
+            setDailyTraffic(latestDailyTrafficByClient(data.daily_traffic));
+          }
           if (data.clients !== undefined) return data.clients;
           throw new Error('Bootstrap clients missing');
         })

@@ -1892,17 +1892,28 @@ publicRoutes.get('/public/bootstrap', async (c) => {
   const limited = await guardPublicMetadata(c, 'bootstrap');
   if (limited) return limited;
 
-  const [settings, snapshot, live] = await Promise.all([
-    getPublicSettings(getDatabase(c.env), fresh),
-    getPublicClientsSnapshot(c, getDatabase(c.env), fresh, includeHidden),
+  const database = getDatabase(c.env);
+  const [settings, snapshot, live, rawDailyTraffic] = await Promise.all([
+    getPublicSettings(database, fresh),
+    getPublicClientsSnapshot(c, database, fresh, includeHidden),
     readPublicLiveSnapshot(c, includeHidden),
+    db.getDailyTraffic(database, 1).catch(() => null),
   ]);
+  const dailyTraffic = rawDailyTraffic
+    ? buildDailyTrafficResponse({
+      snapshot: normalizeDailyTrafficSnapshot(rawDailyTraffic),
+      visibleClients: snapshot.clients.map(client => client.uuid),
+      liveData: live?.data,
+      days: 1,
+    })
+    : null;
   const payload = {
     settings,
     clients: snapshot.clients,
     nodes: snapshot.nodes,
     live,
     live_available: live !== null,
+    daily_traffic: dailyTraffic,
     metadata_version: String(snapshot.expiresAt),
     snapshot_at: Date.now(),
     server_time: Date.now(),

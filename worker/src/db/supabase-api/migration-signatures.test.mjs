@@ -13,6 +13,7 @@ assert.deepEqual(migrationFiles, [
   '6_daily_traffic.sql',
   '7_visitor_logs.sql',
   '8_admin_passkeys.sql',
+  '9_perf_rollups_and_indexes.sql',
 ]);
 assert.deepEqual(BUNDLED_SUPABASE_MIGRATIONS.map(({ version }) => version), [
   '1_core_schema',
@@ -23,6 +24,7 @@ assert.deepEqual(BUNDLED_SUPABASE_MIGRATIONS.map(({ version }) => version), [
   '6_daily_traffic',
   '7_visitor_logs',
   '8_admin_passkeys',
+  '9_perf_rollups_and_indexes',
 ]);
 
 const featureSchemaSql = await readFile(new URL('3_feature_schema.sql', migrationsUrl), 'utf8');
@@ -94,6 +96,14 @@ assert.match(dailyTrafficSql, /create or replace function public\.cfm_daily_traf
 assert.match(dailyTrafficSql, /timezone\('Asia\/Shanghai', time\)/i);
 assert.match(dailyTrafficSql, /grant execute on function public\.cfm_daily_traffic\(integer\) to service_role/i);
 
+const perfPhase2Sql = await readFile(new URL('9_perf_rollups_and_indexes.sql', migrationsUrl), 'utf8');
+assert.match(perfPhase2Sql, /create table if not exists public\.daily_traffic_rollups/i);
+assert.match(perfPhase2Sql, /create table if not exists public\.client_traffic_state/i);
+assert.match(perfPhase2Sql, /alter table public\.daily_traffic_rollups force row level security/i);
+assert.match(perfPhase2Sql, /alter table public\.client_traffic_state force row level security/i);
+assert.match(perfPhase2Sql, /pg_catalog\.pg_class/i);
+assert.match(perfPhase2Sql, /idx_records_client_time_desc/i);
+assert.match(perfPhase2Sql, /idx_ping_snapshots_client_time_desc/i);
 assert.match(adminPasskeysSql, /create table if not exists public\.admin_passkeys/i);
 assert.match(adminPasskeysSql, /alter table public\.admin_passkeys enable row level security/i);
 assert.match(adminPasskeysSql, /alter table public\.admin_passkeys force row level security/i);

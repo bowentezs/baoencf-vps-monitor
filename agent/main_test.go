@@ -1262,3 +1262,113 @@ func TestParsePingRTT(t *testing.T) {
 	}
 }
 
+func TestTrafficResetTrackerSaveThrottleAndFlush(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "traffic-state.json")
+	t.Setenv("CF_MONITOR_TRAFFIC_STATE_FILE", statePath)
+
+	tracker := newTrafficResetTracker(1, "wan")
+	tracker.saveInterval = 60 * time.Second
+	now := time.Date(2026, time.July, 15, 10, 0, 0, 0, time.UTC)
+	bootedAt := now.Add(-48 * time.Hour)
+
+	tracker.adjustSinceBoot(100, 200, now, bootedAt)
+	// First write forces immediate save.
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("expected initial state file to exist: %v", err)
+	}
+	info1, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Update 5s later: should stay in memory only (dirty=true).
+	tracker.adjustSinceBoot(500, 800, now.Add(5*time.Second), bootedAt)
+	if !tracker.dirty {
+		t.Fatal("expected tracker to mark dirty when save is throttled")
+	}
+	info2, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info2.ModTime().Equal(info1.ModTime()) {
+		t.Fatalf("expected throttled write to skip disk flush")
+	}
+
+	// Explicit flush persists immediately.
+	tracker.flush()
+	if tracker.dirty {
+		t.Fatal("expected dirty=false after flush")
+	}
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved trafficResetState
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.PeriodUp != 500 || saved.PeriodDown != 800 {
+		t.Fatalf("flushed totals = (%d,%d), want (500,800)", saved.PeriodUp, saved.PeriodDown)
+	}
+}
+
+func TestParseProcUptimeSec(t *testing.T) {
+	if got := parseProcUptimeSec("12345.67 98765.43\n"); got != 12345 {
+		t.Fatalf("parseProcUptimeSec = %d, want 12345", got)
+	}
+	if got := parseProcUptimeSec(""); got != 0 {
+		t.Fatalf("parseProcUptimeSec(empty) = %d, want 0", got)
+	}
+	if got := parseProcUptimeSec("-5.1 0.0"); got != 0 {
+		t.Fatalf("parseProcUptimeSec(neg) = %d, want 0", got)
+	}
+}
+
+func TestProcessCountFromProcZeroSort(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"1", "42", "999", "self", "net", "cpuinfo", "12abc"} {
+		if err := os.Mkdir(filepath.Join(root, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := processCountFromProc(root); got != 3 {
+		t.Fatalf("processCountFromProc = %d, want 3", got)
+	}
+}
+
+func TestReportPreparerDedupeUnlockItems(t *testing.T) {
+	p := &reportPreparer{}
+	items := []UnlockItem{{Platform: "ChatGPT", Status: "yes", Region: "US"}}
+	r1 := Report{UnlockItems: items}
+	p.dedupeUnlockItems(&r1)
+	if len(r1.UnlockItems) != 1 {
+		t.Fatalf("first report should keep unlock_items, got %d", len(r1.UnlockItems))
+	}
+
+	r2 := Report{UnlockItems: []UnlockItem{{Platform: "ChatGPT", Status: "yes", Region: "US"}}}
+	p.dedupeUnlockItems(&r2)
+	if len(r2.UnlockItems) != 0 {
+		t.Fatalf("unchanged unlock_items should be omitted, got %d", len(r2.UnlockItems))
+	}
+
+	r3 := Report{UnlockItems: []UnlockItem{{Platform: "ChatGPT", Status: "no"}}}
+	p.dedupeUnlockItems(&r3)
+	if len(r3.UnlockItems) != 1 {
+		t.Fatalf("changed unlock_items should be sent, got %d", len(r3.UnlockItems))
+	}
+}
+
+func BenchmarkProcessCountFromProc(b *testing.B) {
+	root := b.TempDir()
+	for i := 1; i <= 120; i++ {
+		_ = os.Mkdir(filepath.Join(root, strconv.Itoa(i)), 0o755)
+	}
+	for _, name := range []string{"self", "net", "stat", "meminfo", "uptime"} {
+		_ = os.Mkdir(filepath.Join(root, name), 0o755)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = processCountFromProc(root)
+	}
+}
+

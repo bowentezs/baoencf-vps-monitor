@@ -2,6 +2,7 @@ import type { LiveDataResponse } from '../contexts/LiveDataContext';
 import { normalizeLiveDataResponse } from './liveDataResponse.ts';
 import { normalizePublicClient, normalizePublicClients, sortPublicClients } from './publicClients.ts';
 import { normalizePublicSettings, type PublicSettings } from './publicSettings.ts';
+import { normalizeDailyTrafficResponse, type DailyTrafficResponse } from './dailyTraffic.ts';
 import { fetchWithBootstrapRetry } from './api.ts';
 import type { ClientInfo } from '../types';
 import { getLocalStorageItem, removeLocalStorageItem, setLocalStorageItem } from './browserStorage.ts';
@@ -12,6 +13,7 @@ export interface PublicBootstrapPayload {
   nodes?: ClientInfo[];
   live?: LiveDataResponse | null;
   live_available?: boolean;
+  daily_traffic?: DailyTrafficResponse | null;
   metadata_version?: string;
   snapshot_at?: number;
   server_time?: number;
@@ -54,6 +56,9 @@ function normalizePublicBootstrap(payload: unknown, options: { includeHidden?: b
     nodes: record.nodes === undefined ? undefined : normalizePublicClients(record.nodes, options),
     live: record.live === undefined ? undefined : normalizeLiveDataResponse(record.live),
     live_available: typeof record.live_available === 'boolean' ? record.live_available : undefined,
+    daily_traffic: record.daily_traffic === undefined || record.daily_traffic === null
+      ? undefined
+      : (normalizeDailyTrafficResponse(record.daily_traffic) || undefined),
     metadata_version: typeof record.metadata_version === 'string' ? record.metadata_version : undefined,
     snapshot_at: typeof record.snapshot_at === 'number' && Number.isFinite(record.snapshot_at) ? record.snapshot_at : undefined,
     server_time: typeof record.server_time === 'number' && Number.isFinite(record.server_time) ? record.server_time : undefined,
