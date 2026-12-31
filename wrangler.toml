@@ -2,8 +2,8 @@ name = "cf-vps-monitor"
 main = "worker/src/index.ts"
 compatibility_date = "2026-06-21"
 compatibility_flags = ["nodejs_compat"]
-workers_dev = true
-preview_urls = true
+workers_dev = false
+preview_urls = false
 
 # 如需绑定自定义域名，可取消注释并修改为你自己的域名：
 # routes = [
