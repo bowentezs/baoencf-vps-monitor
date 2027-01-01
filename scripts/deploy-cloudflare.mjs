@@ -60,8 +60,12 @@ function writeDeployConfig() {
     ? generated.replace(/CURRENT_GIT_COMMIT\s*=\s*"[^"]*"/, `CURRENT_GIT_COMMIT = "${commit}"`)
     : generated.replace(/(\[vars\]\s*)/, `$1\nCURRENT_GIT_COMMIT = "${commit}"\n`);
   if (keepsExistingVars) {
-    // 保护线上既有环境变量：彻底移除 [vars] 块，防止任何占位值推向 Cloudflare
-    generated = generated.replace(/\[vars\][\s\S]*?(?=\n\[|$)/, '');
+    // 保护线上既有环境变量：仅移除 SUPABASE_URL 占位行，保留 CURRENT_GIT_COMMIT 以刷新线上版本 SHA
+    if (commit) {
+      generated = generated.replace(/^\s*SUPABASE_URL\s*=\s*"[^"]*"\r?\n?/m, '');
+    } else {
+      generated = generated.replace(/\[vars\][\s\S]*?(?=\n\[|$)/, '');
+    }
   }
   generated = generated
     .replace('main = "worker/src/index.ts"', 'main = "../src/index.ts"')
@@ -123,11 +127,21 @@ function buildWranglerDeployArgs() {
 writeDeployConfig();
 const hasDeploySecretsFile = writeDeploySecretsFile();
 
-if (isDryRun) {
-  const args = buildWranglerDeployArgs();
-  const deploy = runWrangler(args, { stdio: 'inherit' });
+function cleanupDeployArtifacts() {
+  rmSync(deployConfig, { force: true });
   if (hasDeploySecretsFile) rmSync(deploySecretsFile, { force: true });
-  process.exit(deploy.status ?? 1);
+}
+
+if (isDryRun) {
+  let status = 1;
+  try {
+    const args = buildWranglerDeployArgs();
+    const deploy = runWrangler(args, { stdio: 'inherit' });
+    status = deploy.status ?? 1;
+  } finally {
+    cleanupDeployArtifacts();
+  }
+  process.exit(status);
 }
 
 if (!keepsExistingVars && !hasDeploySecretsFile) {
@@ -136,7 +150,12 @@ if (!keepsExistingVars && !hasDeploySecretsFile) {
 
 console.log('Deploying Worker. Initialize the database after deploy at /db-init.');
 
-const args = buildWranglerDeployArgs();
-const deploy = runWrangler(args, { stdio: 'inherit' });
-if (hasDeploySecretsFile) rmSync(deploySecretsFile, { force: true });
-if (deploy.status !== 0) process.exit(deploy.status ?? 1);
+let status = 1;
+try {
+  const args = buildWranglerDeployArgs();
+  const deploy = runWrangler(args, { stdio: 'inherit' });
+  status = deploy.status ?? 1;
+} finally {
+  cleanupDeployArtifacts();
+}
+if (status !== 0) process.exit(status);
